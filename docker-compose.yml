@@ -1,0 +1,12 @@
+# A PostgreSQL database on your own computer.
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: a2a
+      POSTGRES_DB: a2a
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run "npm run setup" first}
+    ports: ["127.0.0.1:5434:5432"]   # reachable from your computer only
+    volumes: ["a2a-data:/var/lib/postgresql/data"]
+volumes:
+  a2a-data:

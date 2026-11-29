@@ -1,0 +1,229 @@
+// The admin side. The server checks every action; hiding a button here is only for convenience.
+import { h, api, session, money, when, form, field, act, avatar, footer, chatBox } from './lib.js';
+
+const view = document.getElementById('view');
+const nav = document.getElementById('nav');
+let live;
+let onLive = () => {};
+const show = (...els) => view.replaceChildren(...els.filter(Boolean));
+const go = (hash) => { if (location.hash === hash) route(); else location.hash = hash; };
+
+function signedOut() {
+  nav.replaceChildren();
+  const login = form([
+    field('Email', 'email', { type: 'email', required: true, autocomplete: 'username' }),
+    field('Password', 'password', { type: 'password', required: true, autocomplete: 'current-password' }),
+    field('6-digit code or recovery code', 'code', { autocomplete: 'one-time-code', maxlength: '20', hint: 'Leave empty the first time you sign in.' }),
+  ], 'Sign in', async (f) => { await api('/api/admin/auth/login', { method: 'POST', body: f }); await start(); });
+  const request = form([
+    field('Name', 'name', { required: true }), field('Email', 'email', { type: 'email', required: true }),
+    field('Password', 'password', { type: 'password', required: true, minlength: '12', autocomplete: 'new-password', hint: 'At least 12 characters.' }),
+  ], 'Request access', async (f, el) => { const r = await api('/api/admin/auth/request', { method: 'POST', body: f }); el.reset(); alert(r.message); });
+  show(h('div', { class: 'narrow' }, h('div', { class: 'panel' }, h('h1', {}, 'Admin sign in'), login),
+    h('details', {}, h('summary', {}, 'New admin? Request access'), h('div', { class: 'panel' }, request))));
+}
+
+function confirmRequest(token) {
+  nav.replaceChildren();
+  show(h('div', { class: 'panel narrow' }, h('h1', {}, 'Confirm your request'),
+    form(field('The password you chose', 'password', { type: 'password', required: true }), 'Confirm', async (f) => {
+      await api('/api/admin/auth/confirm', { method: 'POST', body: { token, ...f } });
+      show(h('div', { class: 'panel narrow' }, h('p', {}, 'Confirmed. Now wait for the main admin to approve you.'), h('a', { href: '#/items' }, 'Sign in')));
+    })));
+}
+
+async function setupTwoStep() {
+  const { secret, qr } = await api('/api/admin/auth/mfa/setup', { method: 'POST' });
+  show(h('div', { class: 'panel narrow' }, h('h1', {}, 'Set up two-step sign-in'),
+    h('p', {}, 'Scan this with Google Authenticator, Microsoft Authenticator or a similar app, or type the key.'),
+    h('img', { class: 'qr', src: qr, alt: 'Setup QR code' }), h('p', {}, h('code', {}, secret)),
+    form(field('6-digit code from the app', 'code', { required: true, inputmode: 'numeric', autocomplete: 'one-time-code' }), 'Turn on', async (f) => {
+      const r = await api('/api/admin/auth/mfa/enable', { method: 'POST', body: f });
+      session.csrf = r.csrf;
+      show(h('div', { class: 'panel narrow' }, h('h1', {}, 'Save your recovery codes'),
+        h('p', {}, 'Each works once if you lose your phone. Write them down now: they are not shown again.'),
+        h('ul', {}, r.recoveryCodes.map((c) => h('li', {}, h('code', {}, c)))), act('I have saved them', () => start(), '')));
+    })));
+}
+
+// ---------- items ----------
+async function items() {
+  const list = h('ul', { class: 'list' });
+  const more = h('div', { class: 'actions' });
+  let q = '';
+  let timer;
+  async function load(before) {
+    const params = new URLSearchParams({ q });
+    if (before) params.set('before', before);
+    const rows = await api(`/api/admin/items?${params}`);
+    if (!before) list.replaceChildren();
+    list.append(...rows.map((i) => h('li', { class: 'row' },
+      h('a', { class: 'grow', href: `#/item/${i.id}` }, i.title),
+      h('span', {}, `${money(i.price)} · ${i.category} · qty ${i.stock}${i.reserved ? ` (${i.reserved} being paid)` : ''} · ${i.photos} photos`),
+      h('span', { class: `tag ${i.status}` }, i.status))));
+    more.replaceChildren(rows.length === 50 ? act('Show more', () => load(rows.at(-1).id)) : '');
+  }
+  show(h('h1', {}, 'Items'), h('div', { class: 'row' }, h('input', { class: 'grow', type: 'search', placeholder: 'Search titles', 'aria-label': 'Search titles',
+    oninput: (e) => { clearTimeout(timer); timer = setTimeout(() => { q = e.target.value; load(); }, 250); } }), h('a', { class: 'button second', href: '#/item/new' }, 'Add item')), h('p'), list, more);
+  await load();
+}
+
+async function item(arg) {
+  const categories = await api('/api/categories');
+  if (!categories.length) return go('#/categories');
+  const isNew = arg === 'new';
+  const data = isNew ? { stock: 1, status: 'draft', images: [], categoryId: categories[0].id } : await api(`/api/admin/items/${arg}`);
+  const details = form([
+    field('Category', 'categoryId', { tag: 'select', options: categories.map((c) => [c.id, c.name]), value: String(data.categoryId) }),
+    field('Title', 'title', { required: true, minlength: '3', maxlength: '100', value: data.title }),
+    field('Main description (required)', 'description', { tag: 'textarea', required: true, minlength: '10', maxlength: '4000', value: data.description }),
+    field('Extra search words', 'keywords', { maxlength: '200', value: data.keywords, hint: 'For example: sneakers, size 42, leather' }),
+    field('Price (KES)', 'price', { type: 'number', required: true, min: '1', max: '250000', value: data.price }),
+    field('Quantity', 'stock', { type: 'number', required: true, min: '0', value: data.stock }),
+    field('Visibility', 'status', { tag: 'select', options: [['draft', 'Draft (hidden)'], ['published', 'Published (customers see it)']], value: data.status === 'published' ? 'published' : 'draft' }),
+  ], isNew ? 'Create item, then add photos' : 'Save changes', async (f) => {
+    const body = { ...f, categoryId: Number(f.categoryId), price: Number(f.price), stock: Number(f.stock), version: data.version };
+    if (isNew) return go(`#/item/${(await api('/api/admin/items', { method: 'POST', body })).id}`);
+    await api(`/api/admin/items/${arg}`, { method: 'PUT', body });
+    go(`#/item/${arg}`);
+  });
+
+  const note = h('input', { maxlength: '300', placeholder: 'Description for these photos (optional)', 'aria-label': 'Photo description' });
+  const progress = h('p', { class: 'muted' });
+  const picker = h('input', { type: 'file', multiple: true, accept: 'image/jpeg,image/png,image/webp', 'aria-label': 'Add photos',
+    onchange: async (e) => {
+      const files = [...e.target.files].slice(0, 10 - data.images.length);
+      try {
+        for (const [n, file] of files.entries()) {
+          progress.textContent = `Uploading ${n + 1} of ${files.length}…`;
+          await api(`/api/admin/items/${arg}/images?description=${encodeURIComponent(note.value)}`, { method: 'POST', file });
+        }
+      } catch (err) { alert(err.message); }
+      go(`#/item/${arg}`);
+    } });
+  const photos = h('div', { class: 'grid' }, data.images.map((im) => {
+    const text = h('input', { maxlength: '300', value: im.description, placeholder: 'Description (optional)', 'aria-label': 'Photo description' });
+    return h('div', { class: 'card' }, h('div', { class: 'photo' }, h('img', { src: im.url, alt: '' })), h('div', { class: 'body' }, text,
+      h('div', { class: 'row actions' }, act('Save', async () => { await api(`/api/admin/images/${im.id}`, { method: 'PATCH', body: { description: text.value } }); }),
+        act('Delete', async () => { await api(`/api/admin/images/${im.id}`, { method: 'DELETE' }); go(`#/item/${arg}`); }, 'danger'))));
+  }));
+  show(h('h1', {}, isNew ? 'New item' : 'Edit item'), h('div', { class: 'two' },
+    h('div', { class: 'panel' }, details, !isNew && h('p', {}, act('Remove item from shop', async () => {
+      if (!confirm('Remove this item?')) return;
+      await api(`/api/admin/items/${arg}`, { method: 'DELETE' }); go('#/items');
+    }, 'danger'))),
+    !isNew && h('div', {}, h('h2', {}, `Photos (${data.images.length} of 10)`), data.images.length < 10 && h('div', { class: 'panel' }, note, h('p', {}, picker), progress), h('p'), photos)));
+}
+
+async function categories() {
+  const list = await api('/api/categories');
+  show(h('h1', {}, 'Categories'), h('div', { class: 'panel narrow' }, form(field('New category', 'name', { required: true, maxlength: '40' }), 'Add', async (f) => {
+    await api('/api/admin/categories', { method: 'POST', body: f }); go('#/categories');
+  })), h('ul', { class: 'list' }, list.map((c) => h('li', { class: 'row' }, h('span', { class: 'grow' }, c.name),
+    act('Delete', async () => { await api(`/api/admin/categories/${c.id}`, { method: 'DELETE' }); go('#/categories'); }, 'danger')))));
+}
+
+async function orders() {
+  const open = await api('/api/admin/orders?open=1');
+  const recent = (await api('/api/admin/orders')).filter((r) => !open.some((x) => x.id === r.id));
+  const run = (o, action, label, question) => act(label, async () => {
+    if (question && !confirm(question)) return;
+    const r = await api(`/api/admin/orders/${o.id}/${action}`, { method: 'POST' });
+    if (action === 'recheck') alert(`M-Pesa says: ${r.result}`);
+    go('#/orders');
+  });
+  const list = (rows) => h('ul', { class: 'list' }, rows.map((o) => h('li', {},
+    h('div', { class: 'row' }, h('strong', { class: 'grow' }, `${o.title} · ${money(o.amount)}`), h('span', { class: `tag ${o.status}` }, o.status.replace('_', ' '))),
+    h('div', { class: 'muted' }, `${o.ref} · ${o.customer} · ${o.phone} · ${when(o.createdAt)}${o.receipt ? ` · M-Pesa ${o.receipt}` : ''}${o.fulfilledAt ? ' · Delivered' : ''}`),
+    h('div', { class: 'pre' }, o.delivery), o.note && h('div', {}, o.note),
+    h('div', { class: 'row' }, h('a', { class: 'button ghost', href: `#/chat/${o.clientId}` }, 'Chat'),
+      o.status === 'paid' && !o.fulfilledAt && run(o, 'fulfil', 'Mark delivered'),
+      ['pending', 'review', 'failed'].includes(o.status) && run(o, 'recheck', 'Check with M-Pesa'),
+      o.status === 'review' && run(o, 'release', 'Close and free the item', 'Only do this if your M-Pesa statement shows NO money for this order. Continue?'),
+      o.status === 'review' && run(o, 'owe-refund', 'Money received: refund it', 'Use this if your statement shows the money arrived. Continue?'),
+      o.status === 'refund_due' && run(o, 'refunded', 'I have refunded it', 'Confirm you sent the money back?')))));
+  show(h('h1', {}, 'Orders'), h('p', { class: 'muted' }, 'Only M-Pesa can mark an order paid.'), h('h2', {}, `Needs action (${open.length})`), list(open), h('h2', {}, 'Other recent orders'), list(recent));
+}
+
+async function chats() {
+  const draw = async () => {
+    const rows = await api('/api/admin/threads');
+    show(h('h1', {}, 'Customer chats'), h('ul', { class: 'list' }, rows.map((t) => h('li', { class: 'row' }, avatar(t.clientId),
+      h('a', { class: 'grow', href: `#/chat/${t.clientId}` }, `${t.name}: ${t.last.slice(0, 90)}`), t.unread && h('span', { class: 'tag' }, 'new'), h('span', { class: 'muted' }, when(t.at))))));
+  };
+  onLive = draw;
+  await draw();
+}
+async function chat(clientId) {
+  if (!/^\d+$/.test(clientId)) return go('#/chats');
+  const { box, refresh } = chatBox(`/api/admin/threads/${clientId}`, true);
+  show(h('h1', {}, 'Chat'), box, form(field('Reply', 'body', { tag: 'textarea', required: true, maxlength: '2000' }), 'Send', async (f, el) => {
+    await api(`/api/admin/threads/${clientId}`, { method: 'POST', body: f }); el.reset(); await refresh();
+  }));
+  onLive = refresh;
+  await refresh();
+}
+
+function profile() {
+  const u = session.user;
+  const picture = h('input', { type: 'file', accept: 'image/jpeg,image/png,image/webp', 'aria-label': 'Choose profile picture',
+    onchange: async (e) => {
+      try { await api('/api/admin/profile/avatar', { method: 'PUT', file: e.target.files[0] }); location.reload(); } catch (err) { alert(err.message); }
+    } });
+  show(h('div', { class: 'narrow' }, h('h1', {}, 'My profile'), h('div', { class: 'panel' }, avatar(u.hasAvatar && u.id, true), h('p', {}, picture),
+    form(field('Name', 'name', { required: true, value: u.name }), 'Save name', async (f) => { await api('/api/admin/profile', { method: 'PATCH', body: f }); await start(); })),
+  h('h2', {}, 'Change password'), h('div', { class: 'panel' }, form([field('Current password', 'current', { type: 'password', required: true }),
+    field('New password', 'next', { type: 'password', required: true, minlength: '12', autocomplete: 'new-password' })], 'Change', async (f, el) => {
+    await api('/api/admin/profile/password', { method: 'POST', body: f }); el.reset(); alert('Password changed.');
+  })), h('p', {}, act('Sign out', async () => { await api('/api/admin/auth/logout', { method: 'POST' }); await start(); }, 'danger'))));
+}
+
+async function team() {
+  const rows = await api('/api/admin/staff');
+  const run = (s, action, label, cls) => act(label, async () => {
+    if (action === 'remove' && !confirm(`Remove ${s.name}? They are signed out at once.`)) return;
+    await api(`/api/admin/staff/${s.id}/${action}`, { method: 'POST' }); go('#/team');
+  }, cls);
+  show(h('h1', {}, 'Admins'), h('p', { class: 'muted' }, 'Approve only people you know. Check the email with them first.'), h('ul', { class: 'list' }, rows.map((s) => h('li', { class: 'row' },
+    avatar(s.id), h('span', { class: 'grow' }, `${s.name} · ${s.email}`), h('span', { class: `tag ${s.status}` }, `${s.role} · ${s.status}`),
+    s.role === 'admin' && [s.status === 'pending' && (s.confirmed ? run(s, 'approve', 'Approve', '') : h('span', { class: 'muted' }, 'waiting for email confirmation')), s.status === 'active' && run(s, 'suspend', 'Suspend'),
+      s.status === 'suspended' && run(s, 'restore', 'Restore'), s.status !== 'removed' && run(s, 'remove', 'Remove', 'danger')]))));
+}
+async function activity() {
+  const rows = await api('/api/admin/audit');
+  show(h('h1', {}, 'Recent activity'), h('ul', { class: 'list' }, rows.map((a) => h('li', {}, `${when(a.at)} · ${a.actor || 'unknown'} · ${a.action} ${a.target} · ${a.ip}`))));
+}
+
+const routes = { items, item, categories, orders, chats, chat, profile, team, activity };
+async function route() {
+  onLive = () => {};
+  const [, first, token] = location.hash.split('/');
+  if (first === 'confirm') return confirmRequest(token);
+  if (!session.user) return signedOut();
+  const [, name = 'items', arg] = location.hash.split('/');
+  const links = [['items', 'Items'], ['categories', 'Categories'], ['orders', 'Orders'], ['chats', 'Chats'],
+    ...(session.user.role === 'owner' ? [['team', 'Admins'], ['activity', 'Activity']] : []), ['profile', 'Profile']];
+  nav.replaceChildren(...links.map(([r, t]) => h('a', { href: `#/${r}`, 'aria-current': r === name && 'page' }, t)));
+  try { await (Object.hasOwn(routes, name) ? routes[name] : items)(arg); }
+  catch (e) {
+    if (e.status === 401) return start();
+    show(h('p', {}, e.message));
+  }
+}
+
+async function start() {
+  const me = await api('/api/admin/me');
+  session.csrf = me.csrf || '';
+  session.user = me.user && !me.setupRequired ? me.user : null;
+  live?.close();
+  if (me.user && me.setupRequired) { nav.replaceChildren(); return setupTwoStep(); }
+  if (session.user) {
+    live = new EventSource('/api/admin/events');
+    live.onmessage = () => onLive();
+  }
+  return route();
+}
+
+footer(await api('/api/config'));
+window.addEventListener('hashchange', route);
+await start();

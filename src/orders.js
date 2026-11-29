@@ -1,0 +1,170 @@
+// The order life cycle. All changes happen inside database transactions with row locks,
+// so two buyers can never both get the last item, and a repeated callback cannot sell it twice.
+import { query, one, many, tx } from './db.js';
+import { config } from './config.js';
+import { HttpError } from './security/validate.js';
+import { randomToken } from './security/crypto.js';
+import { stkPush, stkQuery } from './mpesa.js';
+import { publish } from './events.js';
+
+export const VISIBLE = (a = 'i') => `${a}.status = 'published' AND (${a}.sold_out_at IS NULL OR ${a}.sold_out_at > now() - make_interval(days => ${Number(config.soldOutDays)}))`;
+
+const newRef = () => `A2A${randomToken(9).replace(/[-_]/g, '').toUpperCase().slice(0, 9)}`;
+
+export async function postMessage(db, { clientId, senderId = null, fromStaff, body, itemId = null }) {
+  // The thread row is locked first, so message numbers within one chat are always in order.
+  await db.query('INSERT INTO threads (client_id) VALUES ($1) ON CONFLICT DO NOTHING', [clientId]);
+  await db.query('SELECT 1 FROM threads WHERE client_id = $1 FOR UPDATE', [clientId]);
+  const { rows } = await db.query(
+    `INSERT INTO messages (client_id, sender_id, from_staff, item_id, body) VALUES ($1,$2,$3,$4,$5) RETURNING id`,
+    [clientId, senderId, fromStaff, itemId, body]);
+  await db.query('UPDATE threads SET last_id = $2 WHERE client_id = $1', [clientId, rows[0].id]);
+  await publish({ type: 'message', clientId }, db);
+  return rows[0].id;
+}
+
+export async function createOrder(user, { itemId, phone, delivery }) {
+  // 1) Reserve one unit.
+  const order = await tx(async (db) => {
+    await db.query('SELECT pg_advisory_xact_lock(727002, $1)', [user.id % 2147483647]);
+    const { rows: [item] } = await db.query(`SELECT id, price_kes, stock, reserved FROM items i WHERE id = $1 AND ${VISIBLE()} FOR UPDATE`, [itemId]);
+    if (!item) throw new HttpError(404, 'This item is no longer available');
+    if (item.stock - item.reserved < 1) throw new HttpError(409, item.stock === 0 ? 'Sorry, this item is out of stock' : 'Someone is paying for this item right now. Try again in a few minutes.');
+    const { rows: [mine] } = await db.query(`SELECT count(*)::int AS n, count(*) FILTER (WHERE item_id = $2)::int AS same FROM orders WHERE user_id = $1 AND status = 'pending'`, [user.id, itemId]);
+    if (mine.same > 0 || mine.n >= 2) throw new HttpError(409, 'Finish the payment prompt already on your phone first');
+    await db.query('UPDATE items SET reserved = reserved + 1 WHERE id = $1', [item.id]);
+    const { rows: [o] } = await db.query(
+      `INSERT INTO orders (ref, user_id, item_id, amount_kes, phone, delivery, status) VALUES ($1,$2,$3,$4,$5,$6,'pending') RETURNING *`,
+      [newRef(), user.id, item.id, item.price_kes, phone, delivery]); // the price always comes from the database
+    return o;
+  });
+  // 2) Ask Safaricom to show the PIN prompt (outside the transaction: never hold locks while waiting on a network).
+  try {
+    const checkoutId = await stkPush({ amount: order.amount_kes, phone, ref: order.ref });
+    await query('UPDATE orders SET checkout_id = $2, checked_at = now() WHERE id = $1', [order.id, checkoutId]);
+  } catch (e) {
+    console.error(`order ${order.ref}: ${e.message}`);
+    if (e.definite) {
+      await closeOrder(order.id, 'failed', 'The payment request could not be sent');
+      throw new HttpError(502, 'M-Pesa did not accept the request. Check the number and try again.');
+    }
+    // Unknown outcome: keep the reservation and let the callback or the checker settle it.
+  }
+  return one('SELECT ref, status, amount_kes FROM orders WHERE id = $1', [order.id]);
+}
+
+async function releaseHold(db, order) {
+  if (!order.holds_stock) return;
+  await db.query('UPDATE items SET reserved = reserved - 1 WHERE id = $1', [order.item_id]);
+  await db.query('UPDATE orders SET holds_stock = false WHERE id = $1', [order.id]);
+}
+const lockOrder = async (db, orderId) => {
+  // Always lock the item first, then the order: a fixed order prevents deadlocks.
+  const { rows: [o] } = await db.query('SELECT item_id FROM orders WHERE id = $1', [orderId]);
+  if (!o) return null;
+  await db.query('SELECT 1 FROM items WHERE id = $1 FOR UPDATE', [o.item_id]);
+  return (await db.query('SELECT * FROM orders WHERE id = $1 FOR UPDATE', [orderId])).rows[0];
+};
+
+export function closeOrder(orderId, status, note, from = ['pending']) {
+  return tx(async (db) => {
+    const order = await lockOrder(db, orderId);
+    if (!order || !from.includes(order.status)) return false;
+    await releaseHold(db, order);
+    await db.query('UPDATE orders SET status = $2, note = $3 WHERE id = $1', [order.id, status, note]);
+    return true;
+  });
+}
+
+// The only road to "paid". It is reached only after Safaricom itself confirms the payment.
+export function settlePaid(orderId, receipt = null) {
+  return tx(async (db) => {
+    const order = await lockOrder(db, orderId);
+    if (!order) return;
+    if (['paid', 'refund_due', 'refunded'].includes(order.status)) {
+      if (receipt && !order.receipt) await db.query('UPDATE orders SET receipt = $2 WHERE id = $1', [order.id, receipt]);
+      return;
+    }
+    const { rows: [item] } = await db.query('SELECT * FROM items WHERE id = $1', [order.item_id]);
+    // A late payment (after we gave up) is honoured only if a unit is still free.
+    if (!order.holds_stock && (item.stock - item.reserved < 1 || item.status !== 'published')) {
+      await db.query(`UPDATE orders SET status = 'refund_due', receipt = $2, paid_at = now(), note = 'Paid late; item already gone' WHERE id = $1`, [order.id, receipt]);
+      await postMessage(db, { clientId: order.user_id, fromStaff: true, itemId: item.id, body: `We received your payment for order ${order.ref}, but the item was already sold. An admin will arrange your refund here.` });
+      return;
+    }
+    await db.query(
+      `UPDATE items SET stock = stock - 1, reserved = reserved - $2, version = version + 1,
+              sold_out_at = CASE WHEN stock - 1 = 0 THEN now() ELSE sold_out_at END WHERE id = $1`,
+      [item.id, order.holds_stock ? 1 : 0]);
+    await db.query(`UPDATE orders SET status = 'paid', holds_stock = false, receipt = coalesce($2, receipt), paid_at = now(), note = '' WHERE id = $1`, [order.id, receipt]);
+    await postMessage(db, { clientId: order.user_id, fromStaff: true, itemId: item.id, body: `Payment received for "${item.title}" (order ${order.ref}). We will arrange delivery with you here.` });
+  });
+}
+
+const toReview = (orderId, note) => query(`UPDATE orders SET status = 'review', note = $2 WHERE id = $1 AND status IN ('pending','failed')`, [orderId, note]);
+
+// Callbacks are not signed by Safaricom, so one is treated as a hint and then verified by asking Safaricom.
+export async function handleCallback(ref, body) {
+  const cb = body?.Body?.stkCallback;
+  if (!cb || typeof cb.CheckoutRequestID !== 'string') return;
+  const order = await one('SELECT * FROM orders WHERE ref = $1', [ref]);
+  if (!order || (order.checkout_id && order.checkout_id !== cb.CheckoutRequestID)) return;
+
+  // If Safaricom's first answer to us was lost, we learn the payment's number from this callback.
+  // It must be saved, or the order could never be checked again. (UNIQUE stops reuse on a second order.)
+  if (!order.checkout_id) {
+    const saved = await query('UPDATE orders SET checkout_id = $2 WHERE id = $1 AND checkout_id IS NULL AND NOT EXISTS (SELECT 1 FROM orders WHERE checkout_id = $2)', [order.id, cb.CheckoutRequestID]);
+    if (!saved.rowCount) return;
+    order.checkout_id = cb.CheckoutRequestID;
+  }
+  const check = await stkQuery(order.checkout_id);
+  if (Number(cb.ResultCode) !== 0) {
+    if (check.state === 'failed') await closeOrder(order.id, 'failed', String(cb.ResultDesc || 'Payment not completed').slice(0, 200));
+    return; // otherwise the checker decides later
+  }
+  const meta = Object.fromEntries((cb.CallbackMetadata?.Item || []).map((i) => [i.Name, i.Value]));
+  const receipt = /^[A-Z0-9]{8,15}$/.test(meta.MpesaReceiptNumber) ? meta.MpesaReceiptNumber : null;
+  const amountOk = Number(meta.Amount) === order.amount_kes;
+  if (check.state === 'success' && amountOk) return settlePaid(order.id, receipt);
+  if (receipt) await query('UPDATE orders SET receipt = $2 WHERE id = $1 AND receipt IS NULL AND NOT EXISTS (SELECT 1 FROM orders WHERE receipt = $2)', [order.id, receipt]);
+  if (check.state === 'unknown' && order.status === 'pending') return; // checker will ask again
+  await toReview(order.id, `Check M-Pesa statement. Receipt ${receipt || 'none'}, amount ${amountOk ? 'matches' : 'differs'}, status check: ${check.state}`);
+}
+
+// Asks Safaricom about payments that never called back. "FOR UPDATE SKIP LOCKED" lets several servers share the work.
+export async function reconcile({ minAgeSeconds = 30, giveUpMinutes = 15 } = {}) {
+  const due = await many(
+    `UPDATE orders SET checked_at = now() WHERE id IN (
+       SELECT id FROM orders WHERE status = 'pending' AND checked_at <= now() - make_interval(secs => $1)
+       ORDER BY checked_at LIMIT 10 FOR UPDATE SKIP LOCKED)
+     RETURNING id, checkout_id, created_at <= now() - make_interval(mins => $2) AS old`, [minAgeSeconds, giveUpMinutes]);
+  for (const o of due) {
+    if (!o.checkout_id) {
+      if (o.old) await toReview(o.id, 'M-Pesa never answered; check your statement before freeing the item');
+      continue;
+    }
+    const r = await stkQuery(o.checkout_id);
+    if (r.state === 'success') await settlePaid(o.id);
+    else if (r.state === 'failed') await closeOrder(o.id, 'failed', r.reason);
+    else if (o.old) await toReview(o.id, 'M-Pesa gave no clear answer; check your statement');
+  }
+}
+
+// For a "review" order where your statement shows money arrived but it cannot be confirmed automatically.
+export function markRefundDue(orderId) {
+  return tx(async (db) => {
+    const order = await lockOrder(db, orderId);
+    if (order?.status !== 'review') return false;
+    await releaseHold(db, order);
+    await db.query(`UPDATE orders SET status = 'refund_due', note = 'Money received; refund the customer' WHERE id = $1`, [order.id]);
+    return true;
+  });
+}
+
+export async function recheck(orderId) {
+  const o = await one('SELECT * FROM orders WHERE id = $1', [orderId]);
+  if (!o?.checkout_id || !['pending', 'review', 'failed'].includes(o.status)) throw new HttpError(409, 'Nothing to check for this order');
+  const r = await stkQuery(o.checkout_id);
+  if (r.state === 'success') await settlePaid(o.id);
+  return r.state;
+}

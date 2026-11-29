@@ -1,0 +1,26 @@
+{
+  "name": "a2a-shop",
+  "version": "1.0.0",
+  "description": "A2A Shop: online store with M-Pesa payments, admin and client sides, in-site chat",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "author": "Anade A'Acharo",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "setup": "node scripts/setup-env.js",
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "create-owner": "node scripts/create-owner.js",
+    "test": "node --test --test-concurrency=1 test/*.test.js"
+  },
+  "dependencies": {
+    "compression": "^1.8.2",
+    "express": "^5.3.0",
+    "pg": "^8.23.1",
+    "qrcode": "^1.5.4",
+    "sharp": "^0.35.5"
+  }
+}

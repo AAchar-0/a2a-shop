@@ -1,0 +1,306 @@
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import sharp from 'sharp';
+import { start, browser } from './helpers.js';
+
+let app, owner, admin, ann, ben, itemId, imageId, picture, ownerSecret;
+const PASS = 'correct horse battery 42';
+before(async () => {
+  app = await start();
+  picture = await sharp({ create: { width: 900, height: 700, channels: 3, noise: { type: 'gaussian', mean: 128, sigma: 40 } } }).png().toBuffer();
+});
+after(() => app.stop());
+
+const code = (secret, offset = 0) => app.crypto.totpCode(secret, Math.floor(Date.now() / 30000) + offset);
+async function client(name) {
+  const b = browser(app.base);
+  const email = `${name}@example.com`;
+  assert.equal((await b.post('/api/auth/register', { email, name, password: PASS })).status, 202);
+  assert.equal((await b.post('/api/auth/login', { email, password: PASS })).status, 200);
+  return b;
+}
+async function enrol(b, email) {
+  const login = await b.post('/api/admin/auth/login', { email, password: PASS });
+  assert.equal(login.data.setupRequired, true);
+  assert.equal((await b.get('/api/admin/items')).status, 403, 'nothing works before two-step sign-in is set up');
+  const { data } = await b.post('/api/admin/auth/mfa/setup');
+  const on = await b.post('/api/admin/auth/mfa/enable', { code: code(data.secret, -1) });
+  assert.equal(on.data.recoveryCodes.length, 8);
+  return { secret: data.secret, recovery: on.data.recoveryCodes };
+}
+async function confirm(email) {
+  const { outbox } = await import('../src/mailer.js');
+  const token = outbox.findLast((m) => m.to === email).text.match(/#\/confirm\/(\S+)/)[1];
+  assert.equal((await browser(app.base).post('/api/admin/auth/confirm', { token, password: 'not the password' })).status, 400);
+  assert.equal((await browser(app.base).post('/api/admin/auth/confirm', { token, password: PASS })).status, 204);
+}
+const newItem = async (extra = {}) => (await admin.post('/api/admin/items', { categoryId: 1, title: 'Leather boots', description: 'Brown leather boots, size 42', keywords: 'shoes', price: 2500, stock: 1, status: 'published', ...extra })).data.id;
+const callback = (ref, id, { result = 0, amount = 2500, receipt = 'QKT1234ABC', secret = app.config.mpesa.callbackSecret } = {}) =>
+  browser(app.base).req('POST', `/api/pay/callback/${secret}/${ref}`, { headers: { origin: '' }, body: { Body: { stkCallback: { CheckoutRequestID: id, ResultCode: result, CallbackMetadata: { Item: [{ Name: 'Amount', Value: amount }, { Name: 'MpesaReceiptNumber', Value: receipt }] } } } } });
+let phones = 0; // a different number each time, so the per-phone limit is only hit where a test means to
+const buy = (who, id) => who.post('/api/orders', { itemId: id, phone: `07${String(10000000 + (phones += 1))}`, delivery: 'Nairobi CBD pickup' });
+const one = async (sql, p) => (await app.db.query(sql, p)).rows[0];
+
+test('two-step codes match the published RFC 6238 test value', () => {
+  const secret = app.crypto.base32Encode(Buffer.from('12345678901234567890'));
+  assert.equal(app.crypto.totpCode(secret, 1), '287082');
+});
+
+test('main admin must set up two-step sign-in; codes cannot be replayed; recovery codes work once', async () => {
+  await app.db.query(`INSERT INTO users (kind, role, email, name, password_hash) VALUES ('staff','owner','boss@example.com','Boss',$1)`, [await app.crypto.hashPassword(PASS)]);
+  owner = browser(app.base);
+  const { secret, recovery } = await enrol(owner, 'boss@example.com');
+  ownerSecret = secret;
+  const other = browser(app.base);
+  const attempt = (c) => other.post('/api/admin/auth/login', { email: 'boss@example.com', password: PASS, code: c });
+  assert.equal((await attempt('')).status, 401);
+  const now = code(secret);
+  assert.equal((await attempt(now)).status, 200);
+  assert.equal((await attempt(now)).status, 401, 'same code twice');
+  assert.equal((await attempt(recovery[0])).status, 200);
+  assert.equal((await attempt(recovery[0])).status, 401);
+});
+
+test('a new admin waits for approval, cannot do owner things, and loses access the moment they are removed', async () => {
+  const anon = browser(app.base);
+  assert.equal((await anon.post('/api/admin/auth/request', { email: 'amy@example.com', name: 'Amy', password: PASS })).status, 202);
+  admin = browser(app.base);
+  assert.equal((await admin.post('/api/admin/auth/login', { email: 'amy@example.com', password: PASS })).status, 401);
+  const { id } = await one(`SELECT id FROM users WHERE email = 'amy@example.com'`);
+  assert.equal((await owner.post(`/api/admin/staff/${id}/approve`)).status, 409, 'unconfirmed requests cannot be approved');
+  await confirm('amy@example.com');
+  assert.equal((await owner.post(`/api/admin/staff/${id}/approve`)).status, 204);
+  await enrol(admin, 'amy@example.com');
+  assert.equal((await admin.get('/api/admin/staff')).status, 403);
+  assert.equal((await admin.post(`/api/admin/staff/${id}/approve`)).status, 403);
+
+  await anon.post('/api/admin/auth/request', { email: 'eve@example.com', name: 'Eve', password: PASS });
+  const eveId = (await one(`SELECT id FROM users WHERE email = 'eve@example.com'`)).id;
+  await confirm('eve@example.com');
+  await owner.post(`/api/admin/staff/${eveId}/approve`);
+  const eve = browser(app.base);
+  await enrol(eve, 'eve@example.com');
+  assert.equal((await eve.get('/api/admin/items')).status, 200);
+  await owner.post(`/api/admin/staff/${eveId}/remove`);
+  assert.equal((await eve.get('/api/admin/items')).status, 401);
+});
+
+test('customers: no account discovery, weak passwords refused, guessing is locked out', async () => {
+  ann = await client('ann');
+  ben = await client('ben');
+  const anon = browser(app.base);
+  const again = await anon.post('/api/auth/register', { email: 'ann@example.com', name: 'Impostor', password: PASS });
+  assert.equal(again.status, 202);
+  assert.equal((await anon.post('/api/auth/register', { email: 'w@example.com', name: 'Weak', password: 'password123' })).status, 400);
+  const wrong = await anon.post('/api/auth/login', { email: 'ann@example.com', password: 'nope nope nope' });
+  const unknown = await anon.post('/api/auth/login', { email: 'nobody@example.com', password: 'nope nope nope' });
+  assert.deepEqual(wrong.data, unknown.data);
+  const statuses = [];
+  for (let i = 0; i < 10; i++) statuses.push((await anon.post('/api/auth/login', { email: 'ben@example.com', password: `guess ${i}` })).status);
+  assert.equal(statuses.at(-1), 429);
+  const stored = await one(`SELECT password_hash, (SELECT token_hash FROM sessions LIMIT 1) AS t FROM users WHERE email='ann@example.com'`);
+  assert.ok(stored.password_hash.startsWith('scrypt$') && !stored.t.includes([...ann.jar.values()][0]));
+});
+
+test('cookies are protected; forged cross-site requests and a client cookie on admin pages are refused', async () => {
+  const b = browser(app.base);
+  const r = await b.post('/api/auth/login', { email: 'ann@example.com', password: PASS });
+  const cookie = r.headers.getSetCookie().join();
+  assert.match(cookie, /HttpOnly/);
+  assert.match(cookie, /SameSite=Strict/);
+  assert.equal((await ann.post('/api/chat', { body: 'x' }, { headers: { origin: 'https://evil.example' } })).status, 403);
+  assert.equal((await ann.post('/api/chat', { body: 'x' }, { headers: { 'x-csrf-token': 'wrong' } })).status, 403);
+  assert.equal((await ann.get('/api/admin/items')).status, 401);
+  assert.equal((await ann.post('/api/admin/categories', { name: 'Hacked' })).status, 401);
+  const page = await ann.get('/');
+  assert.match(page.headers.get('content-security-policy'), /script-src 'self'/);
+  assert.equal(page.headers.get('x-powered-by'), null);
+  assert.equal((await ann.get('/..%2f..%2fpackage.json')).status, 404);
+  assert.equal((await ann.get('/.env')).status, 404);
+  assert.equal((await ann.post('/api/chat', '{"body":')).status, 400);
+});
+
+test('items: description compulsory, stale edits refused, at most 10 photos, fake pictures refused', async () => {
+  const bad = await admin.post('/api/admin/items', { categoryId: 1, title: 'No words', description: '', price: 10, stock: 1, status: 'published' });
+  assert.equal(bad.status, 400);
+  itemId = await newItem();
+  const edit = { categoryId: 1, title: 'Leather boots', description: 'Brown leather boots, size 42', keywords: 'shoes', price: 2500, stock: 1, status: 'published', version: 1 };
+  assert.equal((await admin.put(`/api/admin/items/${itemId}`, edit)).status, 200);
+  assert.equal((await owner.put(`/api/admin/items/${itemId}`, edit)).status, 409);
+  assert.equal((await admin.req('POST', `/api/admin/items/${itemId}/images`, { file: Buffer.from('<svg onload=alert(1)>') })).status, 400);
+  const uploads = await Promise.all(Array.from({ length: 12 }, () => admin.req('POST', `/api/admin/items/${itemId}/images`, { file: picture })));
+  assert.equal(uploads.filter((u) => u.status === 201).length, 10);
+  assert.equal(uploads.filter((u) => u.status === 409).length, 2);
+  imageId = (await ann.get(`/api/items/${itemId}`)).data.images.length;
+  assert.equal(imageId, 10);
+  imageId = (await one('SELECT min(id) AS id FROM item_images')).id;
+});
+
+test('search and hostile input are treated as plain data', async () => {
+  for (const q of ["'; DROP TABLE items;--", '& | ! :*', '<script>', 'a'.repeat(80)]) {
+    assert.equal((await ann.get(`/api/items?q=${encodeURIComponent(q)}&sort=__proto__&after=1_1%3B`)).status, 200);
+  }
+  assert.equal((await ann.get('/api/items?q=boot')).data.items.length, 1);
+  assert.equal((await ann.get('/api/items?q=shoes&sort=cheap')).data.items.length, 1);
+  assert.equal((await ann.get('/api/items/1%20OR%201=1')).status, 400);
+});
+
+test('two buyers cannot both get the last item', async () => {
+  const cy = await client('cy');
+  const dee = await client('dee');
+  const id = await newItem();
+  const [a, b] = await Promise.all([buy(cy, id), buy(dee, id)]);
+  assert.deepEqual([a.status, b.status].sort(), [201, 409]);
+  assert.equal((await one('SELECT reserved FROM items WHERE id=$1', [id])).reserved, 1);
+});
+
+test('a sale: forged callbacks ignored, confirmed payment sells once, photos become blurred', async () => {
+  const sharpBefore = (await ben.get(`/media/item/${imageId}/full`)).data;
+  assert.equal((await buy(ann, 999999)).status, 404);
+  const order = (await ann.post('/api/orders', { itemId, phone: '0712345678', delivery: 'Town', amount: 1 })).data;
+  assert.equal(order.amount_kes, 2500, 'the price comes from the shop, not the browser');
+  const push = app.mpesa.pushes.at(-1);
+  assert.equal(push.Amount, 2500);
+
+  assert.equal((await callback(order.ref, push.id, { secret: 'guess' })).status, 404);
+  app.mpesa.query = { ResultCode: '1032' }; // Safaricom says: cancelled
+  await callback(order.ref, 'ws_CO_wrong');
+  assert.equal((await ann.get(`/api/orders/${order.ref}`)).data.status, 'pending');
+
+  app.mpesa.query = { ResultCode: '0' };
+  await Promise.all([callback(order.ref, push.id), callback(order.ref, push.id), callback(order.ref, push.id)]);
+  assert.equal((await ann.get(`/api/orders/${order.ref}`)).data.status, 'paid');
+  assert.deepEqual(await one('SELECT stock, reserved FROM items WHERE id=$1', [itemId]), { stock: 0, reserved: 0 });
+  assert.equal((await ben.get(`/api/orders/${order.ref}`)).status, 404, 'other customers cannot see it');
+  assert.equal((await ann.get('/api/chat')).data.filter((m) => /Payment received/.test(m.body)).length, 1);
+
+  const detail = (await ben.get(`/api/items/${itemId}`)).data;
+  assert.equal(detail.soldOut, true);
+  assert.ok(detail.images.every((i) => i.url.endsWith('/blur')));
+  const asked = (await ben.get(`/media/item/${imageId}/full`)).data;
+  assert.ok(!asked.equals(sharpBefore), 'asking for the sharp picture still gives the blurred one');
+  assert.ok(asked.equals((await ben.get(`/media/item/${imageId}/blur`)).data));
+  assert.equal((await buy(ann, itemId)).status, 409, 'cannot buy a sold item');
+});
+
+test('after 3 days a sold item disappears from the shop', async () => {
+  await app.db.query(`UPDATE items SET sold_out_at = now() - interval '73 hours' WHERE id = $1`, [itemId]);
+  assert.equal((await browser(app.base).get(`/api/items/${itemId}`)).status, 404, 'hidden even before the cleanup job');
+  assert.equal((await browser(app.base).get(`/media/item/${imageId}/blur`)).status, 404);
+  const { sweep } = await import('../src/jobs.js');
+  await sweep();
+  assert.equal((await one('SELECT status FROM items WHERE id=$1', [itemId])).status, 'removed');
+});
+
+test('unclear or mismatched payments go to review; cancelled ones free the item; silent ones are checked', async () => {
+  const { reconcile } = await import('../src/orders.js');
+  const eli = await client('eli');
+  const id = await newItem();
+  let order = (await buy(eli, id)).data;
+  app.mpesa.query = { ResultCode: '1032' };
+  await callback(order.ref, app.mpesa.pushes.at(-1).id, { result: 1032 });
+  assert.equal((await eli.get(`/api/orders/${order.ref}`)).data.status, 'failed');
+  assert.equal((await one('SELECT reserved FROM items WHERE id=$1', [id])).reserved, 0);
+
+  app.mpesa.query = { ResultCode: '0' };
+  order = (await buy(eli, id)).data;
+  await callback(order.ref, app.mpesa.pushes.at(-1).id, { amount: 1, receipt: 'QKT0000AAA' });
+  assert.equal((await eli.get(`/api/orders/${order.ref}`)).data.status, 'review');
+  const row = await one('SELECT id FROM orders WHERE ref=$1', [order.ref]);
+  assert.equal((await admin.post(`/api/admin/orders/${row.id}/paid`)).status, 404, 'no manual mark-as-paid');
+  assert.equal((await admin.post(`/api/admin/orders/${row.id}/release`)).status, 200);
+
+  order = (await buy(eli, id)).data;
+  app.mpesa.query = {}; // no clear answer
+  await reconcile({ minAgeSeconds: 0 });
+  assert.equal((await eli.get(`/api/orders/${order.ref}`)).data.status, 'pending');
+  app.mpesa.query = { ResultCode: '0' };
+  await reconcile({ minAgeSeconds: 0 });
+  assert.equal((await eli.get(`/api/orders/${order.ref}`)).data.status, 'paid');
+});
+
+test('a refused payment request frees the item at once', async () => {
+  const fay = await client('fay');
+  const id = await newItem();
+  app.mpesa.push = [400, { errorMessage: 'Bad Request - Invalid PhoneNumber' }];
+  assert.equal((await buy(fay, id)).status, 502);
+  app.mpesa.push = null;
+  assert.equal((await one('SELECT reserved FROM items WHERE id=$1', [id])).reserved, 0);
+});
+
+test('chat stays private, arrives live, and profile pictures follow the rules', async () => {
+  const abort = new AbortController();
+  const stream = await fetch(`${app.base}/api/events`, { headers: { cookie: [...ann.jar].map((c) => c.join('=')).join('; ') }, signal: abort.signal });
+  const reader = stream.body.getReader();
+  await reader.read();
+  const annId = (await ann.get('/api/me')).data.user.id;
+  await ann.post('/api/chat', { body: '<img src=x onerror=alert(1)>' });
+  assert.match(Buffer.from((await reader.read()).value).toString(), /"type":"message"/);
+  abort.abort();
+  assert.equal((await admin.post(`/api/admin/threads/${annId}`, { body: 'Hello Ann' })).status, 201);
+  assert.ok((await ann.get('/api/chat')).data.some((m) => m.body === 'Hello Ann'));
+  const dan = await client('dan');
+  assert.equal((await dan.get('/api/chat')).data.length, 0);
+  assert.equal((await dan.get(`/api/admin/threads/${annId}`)).status, 401);
+
+  assert.equal((await ann.req('PUT', '/api/profile/avatar', { file: picture })).status, 204);
+  assert.equal((await ann.get(`/media/avatar/${annId}`)).status, 200);
+  assert.equal((await dan.get(`/media/avatar/${annId}`)).status, 302);
+});
+
+test('password reset signs out everywhere and the link works once', async () => {
+  const { outbox } = await import('../src/mailer.js');
+  await browser(app.base).post('/api/auth/forgot', { email: 'ann@example.com' });
+  await new Promise((r) => setTimeout(r, 200));
+  const token = outbox.at(-1).text.match(/#\/reset\/(\S+)/)[1];
+  const anon = browser(app.base);
+  assert.equal((await anon.post('/api/auth/reset', { token, password: 'a brand new secret phrase' })).status, 204);
+  assert.equal((await ann.get('/api/orders')).status, 401);
+  assert.equal((await anon.post('/api/auth/reset', { token, password: 'a brand new secret phrase' })).status, 400);
+});
+
+test('log lines are in the log analyzer format and hide the callback secret', async () => {
+  const { logLine } = await import('../src/security/http.js');
+  const line = logLine('192.0.2.7', 'POST', '/api/pay/callback/SECRET/A2A1?x=1', 200, 15, 18, new Date('2026-11-01T10:15:32Z'));
+  assert.equal(line, '192.0.2.7 - - [01/Nov/2026:10:15:32 +0000] "POST /api/pay/callback/hidden/A2A1 HTTP/1.1" 200 15 18');
+});
+
+test('lost first answer from M-Pesa: the callback still settles the paid order', async () => {
+  const gus = await client('gus');
+  const id = await newItem();
+  app.mpesa.push = [500, {}];
+  const order = (await buy(gus, id)).data;
+  app.mpesa.push = null;
+  app.mpesa.query = { ResultCode: '0' };
+  await callback(order.ref, 'ws_CO_lost_1', { receipt: 'QKT7777LOST' });
+  assert.equal((await gus.get(`/api/orders/${order.ref}`)).data.status, 'paid');
+});
+
+test('one phone number cannot be flooded with PIN prompts', async () => {
+  const hal = await client('hal');
+  app.mpesa.push = [400, { errorMessage: 'no' }];
+  const id = await newItem();
+  const results = [];
+  for (let i = 0; i < 6; i++) results.push((await hal.post('/api/orders', { itemId: id, phone: '0700000001', delivery: 'Town' })).status);
+  app.mpesa.push = null;
+  assert.equal(results.at(-1), 429);
+});
+
+test('strangers guessing cannot lock out a device that has signed in before', async () => {
+  const ivy = await client('ivy');
+  await app.db.query(`INSERT INTO rate_limits VALUES ('login-acct:ivy@example.com', 1000, now() + interval '10 minutes') ON CONFLICT (key) DO UPDATE SET hits = 1000`);
+  assert.equal((await browser(app.base).post('/api/auth/login', { email: 'ivy@example.com', password: PASS })).status, 429);
+  assert.equal((await ivy.post('/api/auth/login', { email: 'ivy@example.com', password: PASS })).status, 200);
+});
+
+test('live streams: sign-out signals do not crash the server, and do not keep an idle admin signed in', async () => {
+  await app.db.query(`UPDATE sessions SET last_seen = now() - interval '29 minutes' WHERE user_id IN (SELECT id FROM users WHERE kind = 'staff')`);
+  const abort = new AbortController();
+  const stream = await fetch(`${app.base}/api/admin/events`, { headers: { cookie: [...owner.jar].map((c) => c.join('=')).join('; ') }, signal: abort.signal });
+  assert.equal(stream.status, 200);
+  const { id } = await one(`SELECT id FROM users WHERE email = 'boss@example.com'`);
+  assert.equal((await one(`SELECT count(*)::int AS n FROM sessions WHERE user_id = $1 AND last_seen > now() - interval '5 minutes'`, [id])).n, 0);
+  await app.db.query(`BEGIN; SELECT pg_notify('a2a', '{"type":"revoke","userId":${id}}'); SELECT pg_notify('a2a', '{"type":"message","clientId":1}'); COMMIT;`);
+  await stream.text();
+  assert.equal((await browser(app.base).get('/health')).status, 200);
+});

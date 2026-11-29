@@ -1,0 +1,160 @@
+// What customers can do: browse, search, buy, chat.
+import { Router } from 'express';
+import { config, mpesaConfigured } from '../config.js';
+import { query, one, many, tx } from '../db.js';
+import { client, findSession } from '../auth.js';
+import { limit, floodGuard, hit } from '../security/http.js';
+import { safeEqual } from '../security/crypto.js';
+import * as v from '../security/validate.js';
+import { VISIBLE, createOrder, handleCallback, postMessage } from '../orders.js';
+import { openStream } from '../events.js';
+
+export const shop = Router();
+
+export const imageUrl = (imageId, variant) => `/media/item/${imageId}/${variant}`;
+
+shop.get('/api/config', (req, res) => res.json({
+  portfolioUrl: config.portfolioUrl, sourceUrl: config.sourceUrl, soldOutDays: config.soldOutDays,
+  payments: mpesaConfigured(), paymentsTestMode: config.mpesa.env === 'sandbox',
+}));
+
+shop.get('/api/categories', async (req, res) => {
+  res.set('Cache-Control', 'public, max-age=30');
+  res.json(await many('SELECT id, name FROM categories ORDER BY name'));
+});
+
+const SORTS = {
+  new: { order: 'i.id DESC', after: (a, b) => `i.id < ${b}`, key: (r) => `0_${r.id}` },
+  cheap: { order: 'i.price_kes, i.id', after: (a, b) => `(i.price_kes, i.id) > (${a}, ${b})`, key: (r) => `${r.price}_${r.id}` },
+  dear: { order: 'i.price_kes DESC, i.id DESC', after: (a, b) => `(i.price_kes, i.id) < (${a}, ${b})`, key: (r) => `${r.price}_${r.id}` },
+};
+
+shop.get('/api/items', async (req, res) => {
+  const sort = SORTS[Object.hasOwn(SORTS, req.query.sort) ? req.query.sort : 'new']; // only fixed SQL pieces are used
+  const params = [];
+  const p = (value) => `$${params.push(value)}`;
+  const where = [VISIBLE()];
+  if (req.query.category) where.push(`i.category_id = ${p(v.id(req.query.category))}`);
+  const words = v.str(req.query.q, 'Search', { max: 80 }).toLowerCase().match(/[\p{L}\p{N}]+/gu)?.slice(0, 6);
+  if (words) {
+    const q = p(words.map((w) => `${w}:*`).join(' & '));
+    const like = p(`%${words.join('%')}%`);
+    where.push(`(i.search @@ to_tsquery('english', ${q}) OR i.category_id IN (SELECT id FROM categories WHERE name ILIKE ${like}))`);
+  }
+  const cursor = /^(\d{1,9})_(\d{1,15})$/.exec(req.query.after || '');
+  if (cursor) { // keyset paging: page 10,000 is as fast as page 1
+    const a = sort === SORTS.new ? null : `${p(Number(cursor[1]))}::int`;
+    where.push(sort.after(a, `${p(Number(cursor[2]))}::bigint`));
+  }
+  const rows = await many(
+    `SELECT i.id, i.title, i.price_kes AS price, (i.stock = 0) AS "soldOut", c.name AS category,
+            (SELECT id FROM item_images WHERE item_id = i.id ORDER BY id LIMIT 1) AS image
+       FROM items i JOIN categories c ON c.id = i.category_id
+      WHERE ${where.join(' AND ')} ORDER BY ${sort.order} LIMIT 25`, params);
+  const page = rows.slice(0, 24);
+  res.set('Cache-Control', 'public, max-age=5');
+  res.json({
+    items: page.map((r) => ({ ...r, image: r.image && imageUrl(r.image, r.soldOut ? 'blur' : 'thumb') })),
+    next: rows.length > 24 ? sort.key(page.at(-1)) : null,
+  });
+});
+
+shop.get('/api/items/:id', async (req, res) => {
+  const itemId = v.id(req.params.id);
+  const item = await one(
+    `SELECT i.id, i.title, i.description, i.price_kes AS price, (i.stock = 0) AS "soldOut",
+            (i.stock > 0 AND i.stock = i.reserved) AS "onHold", c.id AS "categoryId", c.name AS category
+       FROM items i JOIN categories c ON c.id = i.category_id WHERE i.id = $1 AND ${VISIBLE()}`, [itemId]);
+  if (!item) throw new v.HttpError(404, 'This item is no longer available');
+  const images = await many('SELECT id, description FROM item_images WHERE item_id = $1 ORDER BY id', [itemId]);
+  item.images = images.map((i) => ({ url: imageUrl(i.id, item.soldOut ? 'blur' : 'full'), description: i.description }));
+  res.json(item);
+});
+
+// The server, not the browser, decides whether you get the sharp or the blurred picture.
+shop.get('/media/item/:id/:variant', async (req, res) => {
+  const variant = ['full', 'thumb', 'blur'].includes(req.params.variant) ? req.params.variant : null;
+  if (!variant) throw new v.HttpError(404, 'Not found');
+  const row = await one(
+    `SELECT (i.stock = 0) AS sold, (${VISIBLE()}) AS visible, i.id AS item_id FROM item_images m JOIN items i ON i.id = m.item_id WHERE m.id = $1`,
+    [v.id(req.params.id)]);
+  let isStaff = false;
+  let owns = false;
+  if (row && (!row.visible || row.sold)) { // only look up sessions when it matters
+    const s = await findSession(req, 'staff');
+    isStaff = Boolean(s && !s.mfa_pending);
+    const c = await findSession(req, 'client');
+    owns = Boolean(c && await one(`SELECT 1 FROM orders WHERE user_id = $1 AND item_id = $2 AND status = 'paid'`, [c.id, row.item_id]));
+  }
+  if (!row || (!row.visible && !isStaff && !owns)) throw new v.HttpError(404, 'Not found');
+  const effective = row.sold && !isStaff ? 'blur' : variant;
+  const column = { full: 'full_img', thumb: 'thumb_img', blur: 'blur_img' }[effective];
+  const img = await one(`SELECT ${column} AS data FROM item_images WHERE id = $1`, [req.params.id]);
+  // Short cache for public pictures, because an item can be sold at any moment. Staff views are never shared.
+  res.set('Cache-Control', isStaff || owns ? 'private, no-store' : 'public, max-age=60');
+  res.type('image/webp').send(img.data);
+});
+
+// ---------- buying ----------
+shop.post('/api/orders', client, limit('order', 10, 600), async (req, res) => {
+  if (!mpesaConfigured()) throw new v.HttpError(503, 'M-Pesa payments are not set up yet');
+  if (config.requireVerifiedEmail && !req.user.email_verified_at) throw new v.HttpError(403, 'Confirm your email first');
+  const input = {
+    itemId: v.id(req.body.itemId), phone: v.phone(req.body.phone),
+    delivery: v.str(req.body.delivery, 'Delivery details', { min: 3, max: 300, multiline: true }),
+  };
+  // Nobody can flood one phone with PIN prompts, even using many accounts.
+  await hit(`stk-phone:${input.phone}`, 5, 3600);
+  await hit(`stk-ip:${req.ip}`, 30, 3600);
+  const order = await createOrder(req.user, input);
+  res.status(201).json(order);
+});
+
+const ORDER_FIELDS = `o.ref, o.status, o.amount_kes AS amount, o.receipt, o.created_at AS "createdAt", o.fulfilled_at AS "fulfilledAt", i.id AS "itemId", i.title`;
+shop.get('/api/orders', client, async (req, res) => {
+  res.json(await many(`SELECT ${ORDER_FIELDS} FROM orders o JOIN items i ON i.id = o.item_id WHERE o.user_id = $1 ORDER BY o.id DESC LIMIT 50`, [req.user.id]));
+});
+shop.get('/api/orders/:ref', client, async (req, res) => {
+  // "AND o.user_id = $2" is what stops one customer reading another's order.
+  const order = await one(`SELECT ${ORDER_FIELDS} FROM orders o JOIN items i ON i.id = o.item_id WHERE o.ref = $1 AND o.user_id = $2`, [String(req.params.ref), req.user.id]);
+  if (!order) throw new v.HttpError(404, 'Order not found');
+  res.json(order);
+});
+
+// ---------- chat ----------
+const messageFields = `m.id, m.from_staff AS "fromStaff", m.body, m.created_at AS "createdAt", m.item_id AS "itemId", i.title AS "itemTitle", m.sender_id AS "senderId", u.name AS "senderName"`;
+export async function threadMessages(clientId, after) {
+  const rows = await many(
+    `SELECT ${messageFields} FROM messages m LEFT JOIN items i ON i.id = m.item_id LEFT JOIN users u ON u.id = m.sender_id
+      WHERE m.client_id = $1 AND m.id > $2 ORDER BY m.id DESC LIMIT 100`, [clientId, after]);
+  return rows.reverse();
+}
+export const afterParam = (q) => (q ? v.id(q) : 0);
+
+shop.get('/api/chat', client, async (req, res) => {
+  const messages = await threadMessages(req.user.id, afterParam(req.query.after));
+  if (messages.length) await query('UPDATE threads SET client_read_id = greatest(client_read_id, $2) WHERE client_id = $1', [req.user.id, messages.at(-1).id]);
+  res.json(messages);
+});
+shop.get('/api/chat/unread', client, async (req, res) => {
+  const row = await one(`SELECT count(*)::int AS n FROM messages m JOIN threads t USING (client_id) WHERE m.client_id = $1 AND m.from_staff AND m.id > t.client_read_id`, [req.user.id]);
+  res.json({ unread: row.n });
+});
+shop.post('/api/chat', client, limit('chat', 20, 60), async (req, res) => {
+  if (config.requireVerifiedEmail && !req.user.email_verified_at) throw new v.HttpError(403, 'Confirm your email first');
+  const body = v.str(req.body.body, 'Message', { min: 1, max: 2000, multiline: true });
+  let itemId = req.body.itemId ? v.id(req.body.itemId) : null;
+  if (itemId && !(await one('SELECT 1 FROM items i WHERE id = $1 AND status <> \'draft\'', [itemId]))) itemId = null;
+  await tx((db) => postMessage(db, { clientId: req.user.id, senderId: req.user.id, fromStaff: false, body, itemId }));
+  res.sendStatus(201);
+});
+shop.get('/api/events', client, openStream);
+
+// ---------- Safaricom calls this ----------
+export const mpesaCallback = Router();
+mpesaCallback.post('/api/pay/callback/:secret/:ref', floodGuard(300), async (req, res) => {
+  const { callbackSecret } = config.mpesa;
+  if (!callbackSecret || !safeEqual(req.params.secret, callbackSecret)) return res.sendStatus(404);
+  await handleCallback(String(req.params.ref), req.body);
+  res.json({ ResultCode: 0, ResultDesc: 'Accepted' });
+});

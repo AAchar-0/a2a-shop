@@ -1,0 +1,137 @@
+-- Safe to run on every start: everything uses IF NOT EXISTS.
+CREATE TABLE IF NOT EXISTS users (
+  id            bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  kind          text NOT NULL CHECK (kind IN ('client','staff')),
+  role          text NOT NULL CHECK (role IN ('client','admin','owner')),
+  status        text NOT NULL DEFAULT 'active' CHECK (status IN ('pending','active','suspended','removed')),
+  email         text NOT NULL,
+  name          text NOT NULL,
+  password_hash text NOT NULL,
+  email_verified_at timestamptz,
+  totp_secret   text,                       -- encrypted with APP_KEY
+  totp_enabled  boolean NOT NULL DEFAULT false,
+  totp_last_step bigint NOT NULL DEFAULT 0, -- stops the same 6-digit code being used twice
+  avatar        bytea,
+  created_at    timestamptz NOT NULL DEFAULT now(),
+  CHECK ((kind = 'client') = (role = 'client'))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS users_email_kind ON users (lower(email), kind);
+
+CREATE TABLE IF NOT EXISTS sessions (
+  token_hash  text PRIMARY KEY,             -- only a hash: a stolen database cannot be used to log in
+  user_id     bigint NOT NULL REFERENCES users ON DELETE CASCADE,
+  mfa_pending boolean NOT NULL DEFAULT false,
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  last_seen   timestamptz NOT NULL DEFAULT now(),
+  expires_at  timestamptz NOT NULL
+);
+CREATE INDEX IF NOT EXISTS sessions_user ON sessions (user_id);
+
+CREATE TABLE IF NOT EXISTS recovery_codes (
+  user_id bigint NOT NULL REFERENCES users ON DELETE CASCADE,
+  code_hash text NOT NULL,
+  PRIMARY KEY (user_id, code_hash)
+);
+
+CREATE TABLE IF NOT EXISTS email_tokens (
+  token_hash text PRIMARY KEY,
+  user_id    bigint NOT NULL REFERENCES users ON DELETE CASCADE,
+  purpose    text NOT NULL CHECK (purpose IN ('reset','verify')),
+  expires_at timestamptz NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS rate_limits (
+  key          text PRIMARY KEY,
+  hits         int NOT NULL,
+  window_ends  timestamptz NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS categories (
+  id   bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  name text NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS categories_name ON categories (lower(name));
+
+CREATE TABLE IF NOT EXISTS items (
+  id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  category_id bigint NOT NULL REFERENCES categories,
+  title       text NOT NULL,
+  description text NOT NULL,
+  keywords    text NOT NULL DEFAULT '',
+  price_kes   int  NOT NULL CHECK (price_kes BETWEEN 1 AND 250000),
+  stock       int  NOT NULL DEFAULT 1 CHECK (stock >= 0),
+  reserved    int  NOT NULL DEFAULT 0 CHECK (reserved >= 0),
+  status      text NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','published','removed')),
+  sold_out_at timestamptz,
+  version     int  NOT NULL DEFAULT 1,       -- two admins cannot silently overwrite each other
+  created_by  bigint REFERENCES users,
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  search      tsvector GENERATED ALWAYS AS (
+                setweight(to_tsvector('english', title), 'A') ||
+                setweight(to_tsvector('english', keywords), 'B') ||
+                setweight(to_tsvector('english', description), 'C')) STORED,
+  CHECK (reserved <= stock)                  -- the database itself refuses overselling
+);
+CREATE INDEX IF NOT EXISTS items_search ON items USING gin (search);
+CREATE INDEX IF NOT EXISTS items_public ON items (id DESC) WHERE status = 'published';
+CREATE INDEX IF NOT EXISTS items_price  ON items (price_kes, id) WHERE status = 'published';
+CREATE INDEX IF NOT EXISTS items_cat    ON items (category_id, id DESC) WHERE status = 'published';
+
+CREATE TABLE IF NOT EXISTS item_images (
+  id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  item_id     bigint NOT NULL REFERENCES items ON DELETE CASCADE,
+  description text NOT NULL DEFAULT '',
+  full_img    bytea NOT NULL,
+  thumb_img   bytea NOT NULL,
+  blur_img    bytea NOT NULL
+);
+CREATE INDEX IF NOT EXISTS item_images_item ON item_images (item_id, id);
+
+CREATE TABLE IF NOT EXISTS orders (
+  id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  ref          text NOT NULL UNIQUE,
+  user_id      bigint NOT NULL REFERENCES users,
+  item_id      bigint NOT NULL REFERENCES items,
+  amount_kes   int NOT NULL,
+  phone        text NOT NULL,
+  delivery     text NOT NULL DEFAULT '',
+  status       text NOT NULL CHECK (status IN ('pending','paid','failed','review','refund_due','refunded')),
+  holds_stock  boolean NOT NULL DEFAULT true, -- is one unit reserved for this order right now?
+  checkout_id  text UNIQUE,
+  receipt      text UNIQUE,
+  note         text NOT NULL DEFAULT '',
+  fulfilled_at timestamptz,
+  checked_at   timestamptz NOT NULL DEFAULT now(),
+  created_at   timestamptz NOT NULL DEFAULT now(),
+  paid_at      timestamptz
+);
+CREATE INDEX IF NOT EXISTS orders_user ON orders (user_id, id DESC);
+CREATE INDEX IF NOT EXISTS orders_pending ON orders (checked_at) WHERE status = 'pending';
+
+CREATE TABLE IF NOT EXISTS threads (
+  client_id      bigint PRIMARY KEY REFERENCES users ON DELETE CASCADE,
+  last_id        bigint NOT NULL DEFAULT 0,
+  client_read_id bigint NOT NULL DEFAULT 0,
+  staff_read_id  bigint NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS threads_recent ON threads (last_id DESC);
+
+CREATE TABLE IF NOT EXISTS messages (
+  id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  client_id  bigint NOT NULL REFERENCES users ON DELETE CASCADE,
+  sender_id  bigint REFERENCES users,        -- NULL = automatic shop message
+  from_staff boolean NOT NULL,
+  item_id    bigint REFERENCES items,
+  body       text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS messages_thread ON messages (client_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+  id       bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  actor_id bigint,
+  action   text NOT NULL,
+  target   text NOT NULL DEFAULT '',
+  ip       text NOT NULL DEFAULT '',
+  at       timestamptz NOT NULL DEFAULT now()
+);

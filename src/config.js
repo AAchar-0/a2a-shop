@@ -1,0 +1,61 @@
+// All settings come from environment variables, so no secret is ever written in the code.
+import { existsSync } from 'node:fs';
+
+if (existsSync('.env') && process.env.NODE_ENV !== 'test') process.loadEnvFile('.env');
+
+const env = process.env;
+const production = env.NODE_ENV === 'production';
+const int = (v, d) => (Number.isInteger(Number(v)) && v !== '' && v !== undefined ? Number(v) : d);
+
+function required(name, devDefault) {
+  const v = env[name];
+  if (v) return v;
+  if (!production && devDefault !== undefined) return devDefault;
+  throw new Error(`Missing setting ${name}. Run "npm run setup" or add it on your host.`);
+}
+
+const appKey = Buffer.from(required('APP_KEY', Buffer.alloc(32, 7).toString('base64')), 'base64');
+if (appKey.length !== 32) throw new Error('APP_KEY must be 32 random bytes in base64 (npm run setup makes one).');
+
+const publicUrl = required('PUBLIC_URL', 'http://localhost:3000').replace(/\/$/, '');
+if (production && !publicUrl.startsWith('https://')) throw new Error('PUBLIC_URL must start with https:// in production.');
+
+const mpesaEnv = env.MPESA_ENV === 'production' ? 'production' : 'sandbox';
+// MPESA_BASE_URL exists only so automated tests can point at a fake Safaricom. It is ignored in production.
+const mpesaBase = (!production && env.MPESA_BASE_URL)
+  || (mpesaEnv === 'production' ? 'https://api.safaricom.co.ke' : 'https://sandbox.safaricom.co.ke');
+
+export const config = {
+  production,
+  port: int(env.PORT, 3000),
+  publicUrl,
+  appKey,
+  databaseUrl: required('DATABASE_URL', 'postgres://a2a:a2a@localhost:5434/a2a'),
+  dbPoolSize: int(env.DB_POOL_SIZE, 10),
+  workers: int(env.WEB_CONCURRENCY, 1),
+  trustProxyHops: int(env.TRUST_PROXY_HOPS, 0),
+  soldOutDays: int(env.SOLD_OUT_DAYS, 3),
+  // On by default when live: unconfirmed accounts cannot buy or chat.
+  requireVerifiedEmail: env.REQUIRE_VERIFIED_EMAIL ? env.REQUIRE_VERIFIED_EMAIL === 'true' : production,
+  accessLogFile: env.ACCESS_LOG_FILE || '',
+  portfolioUrl: env.PORTFOLIO_URL || 'https://aachar-0.github.io/',
+  sourceUrl: env.SOURCE_URL || 'https://github.com/AAchar-0/a2a-shop',
+  mail: { brevoKey: env.BREVO_API_KEY || '', from: env.MAIL_FROM || '' },
+  mpesa: {
+    env: mpesaEnv,
+    baseUrl: mpesaBase,
+    consumerKey: env.MPESA_CONSUMER_KEY || '',
+    consumerSecret: env.MPESA_CONSUMER_SECRET || '',
+    shortcode: env.MPESA_SHORTCODE || '',
+    passkey: env.MPESA_PASSKEY || '',
+    // Paybill: CustomerPayBillOnline. Till (Buy Goods): CustomerBuyGoodsOnline and set MPESA_TILL.
+    transactionType: env.MPESA_TRANSACTION_TYPE || 'CustomerPayBillOnline',
+    till: env.MPESA_TILL || '',
+    callbackSecret: env.MPESA_CALLBACK_SECRET || '',
+  },
+};
+
+export const mpesaConfigured = () => {
+  const m = config.mpesa;
+  return Boolean(m.consumerKey && m.consumerSecret && m.shortcode && m.passkey && m.callbackSecret.length >= 24);
+};

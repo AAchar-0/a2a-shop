@@ -1,0 +1,224 @@
+// Sign-up, sign-in, two-step sign-in, password reset and profile.
+import express, { Router } from 'express';
+import QRCode from 'qrcode';
+import { config } from '../config.js';
+import { query, one, tx } from '../db.js';
+import { client, staff, staffSetup, startSession, endSession, findSession, publicUser, audit } from '../auth.js';
+import { hashPassword, verifyPassword, randomToken, sha256, hmac, encrypt, decrypt, newTotpSecret, matchTotp, newRecoveryCodes } from '../security/crypto.js';
+import { hit, clearHits, limit } from '../security/http.js';
+import * as v from '../security/validate.js';
+import { avatarImage } from '../images.js';
+import { sendMail } from '../mailer.js';
+import { publish } from '../events.js';
+
+export const accounts = Router();
+const upload = express.raw({ type: ['image/jpeg', 'image/png', 'image/webp'], limit: '5mb' });
+const WRONG = 'Email, password or code is not correct';
+
+async function emailLink(user, purpose, minutes) {
+  const token = randomToken();
+  await query(`INSERT INTO email_tokens VALUES ($1, $2, $3, now() + make_interval(mins => $4))`, [sha256(token), user.id, purpose, minutes]);
+  // The token sits after "#", which browsers never send to servers, so it cannot end up in logs.
+  return `${config.publicUrl}/#/${purpose}/${token}`;
+}
+const useToken = async (token, purpose) =>
+  (await one('DELETE FROM email_tokens WHERE token_hash = $1 AND purpose = $2 AND expires_at > now() RETURNING user_id', [sha256(String(token)), purpose]))?.user_id;
+
+// A device that has signed in before carries a signed marker, so strangers' wrong guesses cannot lock it out.
+const deviceName = (email) => `a2a_dev_${sha256(email).slice(0, 12)}`;
+const knownDevice = (req, email) => (req.headers.cookie || '').includes(`${deviceName(email)}=${hmac(`device:${email}`)}`);
+const rememberDevice = (res, email) => res.cookie(deviceName(email), hmac(`device:${email}`), { httpOnly: true, secure: config.production, sameSite: 'strict', path: '/', maxAge: 180 * 86_400_000 });
+
+async function throttleLogin(req, email) {
+  await hit(`login-ip:${req.ip}`, 100, 900); // generous: many phone users share one address
+  await hit(`login:${email}:${req.ip}`, 8, 900); // guessing one account from one place
+  if (!knownDevice(req, email)) await hit(`login-acct:${email}`, 60, 900); // guessing one account from many places
+}
+
+// ---------- clients ----------
+accounts.post('/api/auth/register', limit('register', 30, 3600), async (req, res) => {
+  const email = v.email(req.body.email);
+  const name = v.str(req.body.name, 'Name', { min: 2, max: 60 });
+  const hash = await hashPassword(v.newPassword(req.body.password, 10));
+  const user = await one(
+    `INSERT INTO users (kind, role, email, name, password_hash) VALUES ('client','client',$1,$2,$3)
+     ON CONFLICT DO NOTHING RETURNING id`, [email, name, hash]);
+  // Same answer either way, so nobody can find out which emails have accounts.
+  if (user) await sendMail(email, 'Confirm your A2A Shop email', `Welcome, ${name}.\nConfirm your email: ${await emailLink(user, 'verify', 24 * 60)}`);
+  else await sendMail(email, 'A2A Shop sign-up', `You already have an account. Reset your password here if you forgot it: ${config.publicUrl}/#/forgot`);
+  res.status(202).json({ message: 'Check your email, then sign in.' });
+});
+
+accounts.post('/api/auth/login', async (req, res) => {
+  const email = v.email(req.body.email);
+  await throttleLogin(req, email);
+  const user = await one(`SELECT *, (avatar IS NOT NULL) AS has_avatar FROM users WHERE lower(email) = $1 AND kind = 'client'`, [email]);
+  const ok = await verifyPassword(String(req.body.password || '').slice(0, 128), user?.password_hash);
+  if (!ok || user.status !== 'active') throw new v.HttpError(401, WRONG);
+  await clearHits(`login:${email}:${req.ip}`);
+  rememberDevice(res, email);
+  await endSession(req, res, 'client');
+  const csrf = await startSession(res, user);
+  res.json({ user: publicUser(user), csrf });
+});
+
+accounts.post('/api/auth/logout', client, async (req, res) => { await endSession(req, res, 'client'); res.sendStatus(204); });
+
+accounts.get('/api/me', async (req, res) => {
+  const u = await findSession(req, 'client');
+  res.json(u ? { user: publicUser(u), csrf: u.csrf } : { user: null });
+});
+
+accounts.post('/api/auth/resend', client, limit('resend', 3, 3600), async (req, res) => {
+  if (!req.user.email_verified_at) await sendMail(req.user.email, 'Confirm your A2A Shop email', `Confirm your email: ${await emailLink(req.user, 'verify', 24 * 60)}`);
+  res.sendStatus(204);
+});
+
+accounts.post('/api/auth/verify', limit('verify', 20, 3600), async (req, res) => {
+  const userId = await useToken(req.body.token, 'verify');
+  if (!userId) throw new v.HttpError(400, 'This link has expired');
+  await query('UPDATE users SET email_verified_at = now() WHERE id = $1', [userId]);
+  res.sendStatus(204);
+});
+
+accounts.post('/api/auth/forgot', limit('forgot', 5, 3600), async (req, res) => {
+  const email = v.email(req.body.email);
+  const user = await one(`SELECT id FROM users WHERE lower(email) = $1 AND kind = 'client' AND status = 'active'`, [email]);
+  if (user) {
+    // Not awaited: the reply takes the same time whether or not the account exists.
+    emailLink(user, 'reset', 30).then((link) => sendMail(email, 'Reset your A2A Shop password', `Choose a new password (valid 30 minutes): ${link}`)).catch((e) => console.error(e.message));
+  }
+  res.status(202).json({ message: 'If that account exists, a reset link is on its way.' });
+});
+
+accounts.post('/api/auth/reset', limit('reset', 10, 3600), async (req, res) => {
+  const password = v.newPassword(req.body.password, 10);
+  const userId = await useToken(req.body.token, 'reset');
+  if (!userId) throw new v.HttpError(400, 'This link has expired');
+  await query(`UPDATE users SET password_hash = $2, email_verified_at = coalesce(email_verified_at, now()) WHERE id = $1`, [userId, await hashPassword(password)]);
+  await query('DELETE FROM sessions WHERE user_id = $1', [userId]); // sign out everywhere
+  res.sendStatus(204);
+});
+
+// ---------- staff ----------
+accounts.post('/api/admin/auth/request', limit('staff-request', 5, 3600), async (req, res) => {
+  const email = v.email(req.body.email);
+  const name = v.str(req.body.name, 'Name', { min: 2, max: 60 });
+  const hash = await hashPassword(v.newPassword(req.body.password, 12));
+  // A newer request replaces an unconfirmed one, so nobody can "reserve" another person's email.
+  const row = await one(
+    `INSERT INTO users (kind, role, status, email, name, password_hash) VALUES ('staff','admin','pending',$1,$2,$3)
+     ON CONFLICT (lower(email), kind) DO UPDATE SET name = EXCLUDED.name, password_hash = EXCLUDED.password_hash
+       WHERE users.status = 'pending' AND users.email_verified_at IS NULL
+     RETURNING id`, [email, name, hash]);
+  if (row) {
+    await query('DELETE FROM email_tokens WHERE user_id = $1', [row.id]);
+    const token = randomToken();
+    await query(`INSERT INTO email_tokens VALUES ($1, $2, 'verify', now() + interval '24 hours')`, [sha256(token), row.id]);
+    await sendMail(email, 'Confirm your A2A Shop admin request', `Only if YOU asked to be an admin, confirm here with the password you chose: ${config.publicUrl}/admin.html#/confirm/${token}`);
+    await audit(req, 'admin.requested', row.id, row.id);
+  }
+  res.status(202).json({ message: 'Check your email to confirm. Then the main admin must approve you.' });
+});
+
+accounts.post('/api/admin/auth/confirm', limit('staff-confirm', 10, 3600), async (req, res) => {
+  const found = await one(
+    `SELECT u.id, u.password_hash FROM email_tokens t JOIN users u ON u.id = t.user_id
+      WHERE t.token_hash = $1 AND t.expires_at > now() AND u.kind = 'staff'`, [sha256(String(req.body.token))]);
+  if (!(await verifyPassword(String(req.body.password || '').slice(0, 128), found?.password_hash))) throw new v.HttpError(400, 'Link expired or password not correct');
+  await query('UPDATE users SET email_verified_at = now() WHERE id = $1', [found.id]);
+  await query('DELETE FROM email_tokens WHERE user_id = $1', [found.id]);
+  res.sendStatus(204);
+});
+
+accounts.post('/api/admin/auth/login', async (req, res) => {
+  const email = v.email(req.body.email);
+  await throttleLogin(req, `staff:${email}`);
+  const user = await one(`SELECT *, (avatar IS NOT NULL) AS has_avatar FROM users WHERE lower(email) = $1 AND kind = 'staff'`, [email]);
+  let ok = await verifyPassword(String(req.body.password || '').slice(0, 128), user?.password_hash);
+  ok = ok && user.status === 'active';
+  if (ok && user.totp_enabled) {
+    const code = String(req.body.code || '').replace(/\s/g, '').toUpperCase();
+    const step = /^\d{6}$/.test(code) ? matchTotp(decrypt(user.totp_secret), code, user.totp_last_step) : 0;
+    if (step) {
+      // The WHERE clause makes sure a code is accepted only once, even if sent twice at the same moment.
+      ok = (await query('UPDATE users SET totp_last_step = $2 WHERE id = $1 AND totp_last_step < $2', [user.id, step])).rowCount === 1;
+    } else {
+      ok = (await query('DELETE FROM recovery_codes WHERE user_id = $1 AND code_hash = $2', [user.id, sha256(code)])).rowCount === 1;
+    }
+  }
+  if (!ok) { if (user) await audit(req, 'admin.login_failed', user.id, null); throw new v.HttpError(401, WRONG); }
+  await clearHits(`login:staff:${email}:${req.ip}`);
+  rememberDevice(res, `staff:${email}`);
+  await endSession(req, res, 'staff');
+  const csrf = await startSession(res, user, { mfaPending: !user.totp_enabled });
+  await audit(req, 'admin.login', user.id, user.id);
+  res.json({ user: publicUser(user), csrf, setupRequired: !user.totp_enabled });
+});
+
+accounts.post('/api/admin/auth/logout', staffSetup, async (req, res) => { await endSession(req, res, 'staff'); res.sendStatus(204); });
+
+accounts.get('/api/admin/me', async (req, res) => {
+  const u = await findSession(req, 'staff');
+  res.json(u ? { user: publicUser(u), csrf: u.csrf, setupRequired: u.mfa_pending } : { user: null });
+});
+
+accounts.post('/api/admin/auth/mfa/setup', staffSetup, async (req, res) => {
+  if (!req.user.mfa_pending) throw new v.HttpError(409, 'Two-step sign-in is already on');
+  const secret = newTotpSecret();
+  await query('UPDATE users SET totp_secret = $2 WHERE id = $1 AND NOT totp_enabled', [req.user.id, encrypt(secret)]);
+  const url = `otpauth://totp/A2A%20Shop:${encodeURIComponent(req.user.email)}?secret=${secret}&issuer=A2A%20Shop`;
+  res.json({ secret, qr: await QRCode.toDataURL(url, { margin: 1 }) });
+});
+
+accounts.post('/api/admin/auth/mfa/enable', staffSetup, limit('mfa', 10, 900), async (req, res) => {
+  const user = await one('SELECT totp_secret, totp_enabled FROM users WHERE id = $1', [req.user.id]);
+  const step = !user.totp_enabled && user.totp_secret && matchTotp(decrypt(user.totp_secret), String(req.body.code || '').replace(/\s/g, ''));
+  if (!step) throw new v.HttpError(400, 'That code is not correct. Check the time on your phone.');
+  const codes = newRecoveryCodes();
+  await tx(async (db) => {
+    await db.query('UPDATE users SET totp_enabled = true, totp_last_step = $2 WHERE id = $1', [req.user.id, step]);
+    await db.query('INSERT INTO recovery_codes SELECT $1, unnest($2::text[])', [req.user.id, codes.map(sha256)]);
+    await db.query('DELETE FROM sessions WHERE user_id = $1', [req.user.id]);
+  });
+  const csrf = await startSession(res, req.user);
+  await audit(req, 'admin.mfa_enabled', req.user.id);
+  res.json({ recoveryCodes: codes, csrf });
+});
+
+// ---------- profile (same actions for clients and staff) ----------
+for (const [base, guard, minLength] of [['/api/profile', client, 10], ['/api/admin/profile', staff, 12]]) {
+  accounts.patch(base, guard, async (req, res) => {
+    await query('UPDATE users SET name = $2 WHERE id = $1', [req.user.id, v.str(req.body.name, 'Name', { min: 2, max: 60 })]);
+    res.sendStatus(204);
+  });
+  accounts.put(`${base}/avatar`, guard, limit('avatar', 20, 3600), upload, async (req, res) => {
+    await query('UPDATE users SET avatar = $2 WHERE id = $1', [req.user.id, await avatarImage(req.body)]);
+    res.sendStatus(204);
+  });
+  accounts.delete(`${base}/avatar`, guard, async (req, res) => {
+    await query('UPDATE users SET avatar = NULL WHERE id = $1', [req.user.id]);
+    res.sendStatus(204);
+  });
+  accounts.post(`${base}/password`, guard, limit('password', 8, 900), async (req, res) => {
+    const next = v.newPassword(req.body.next, minLength);
+    const { password_hash } = await one('SELECT password_hash FROM users WHERE id = $1', [req.user.id]);
+    if (!(await verifyPassword(String(req.body.current || '').slice(0, 128), password_hash))) throw new v.HttpError(400, 'Current password is not correct');
+    await query('UPDATE users SET password_hash = $2 WHERE id = $1', [req.user.id, await hashPassword(next)]);
+    await query('DELETE FROM sessions WHERE user_id = $1 AND token_hash <> $2', [req.user.id, req.user.token_hash]);
+    await publish({ type: 'revoke', userId: req.user.id });
+    res.sendStatus(204);
+  });
+}
+
+// Profile pictures are private: you see your own, and shop staff and customers can see each other in chat.
+accounts.get('/media/avatar/:id', async (req, res) => {
+  const targetId = v.id(req.params.id);
+  const viewer = (await findSession(req, 'staff')) || null;
+  const buyer = await findSession(req, 'client');
+  const target = await one('SELECT kind, avatar FROM users WHERE id = $1', [targetId]);
+  const allowed = target && ((viewer && !viewer.mfa_pending) || (buyer && (buyer.id === targetId || target.kind === 'staff')));
+  res.set('Cache-Control', 'private, no-cache');
+  if (!allowed || !target.avatar) return res.redirect('/img/avatar.svg');
+  res.type('image/webp').send(target.avatar);
+});

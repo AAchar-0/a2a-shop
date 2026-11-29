@@ -1,0 +1,83 @@
+// Test set-up: a real PostgreSQL database and a FAKE Safaricom (used only by tests; the app never contains it).
+import http from 'node:http';
+import { existsSync } from 'node:fs';
+
+const mpesa = { query: { ResultCode: '0' }, push: null, pushes: [], server: null };
+mpesa.server = http.createServer((req, res) => {
+  let body = '';
+  req.on('data', (c) => (body += c));
+  req.on('end', () => {
+    const send = (s, d) => { res.writeHead(s, { 'content-type': 'application/json' }); res.end(JSON.stringify(d)); };
+    if (req.url.startsWith('/oauth')) return send(200, { access_token: 't', expires_in: '3599' });
+    if (req.url.endsWith('processrequest')) {
+      if (mpesa.push) return send(...mpesa.push);
+      const b = JSON.parse(body);
+      const id = `ws_CO_${mpesa.pushes.push(b)}_${Date.now()}`;
+      b.id = id;
+      return send(200, { ResponseCode: '0', CheckoutRequestID: id });
+    }
+    return send(200, mpesa.query);
+  });
+});
+await new Promise((r) => mpesa.server.listen(0, r));
+
+// The tests ERASE their database, so they only ever use one whose name ends in "_test".
+let testUrl = process.env.TEST_DATABASE_URL;
+if (!testUrl) {
+  if (existsSync('.env')) process.loadEnvFile('.env');
+  const url = new URL(process.env.DATABASE_URL || 'postgres://postgres:postgres@localhost:5432/a2a');
+  url.pathname = '/a2a_test';
+  testUrl = url.href;
+}
+if (!new URL(testUrl).pathname.endsWith('_test')) throw new Error('TEST_DATABASE_URL must name a database ending in _test');
+
+Object.assign(process.env, {
+  NODE_ENV: 'test',
+  DATABASE_URL: testUrl, APP_KEY: Buffer.alloc(32, 7).toString('base64'), REQUIRE_VERIFIED_EMAIL: 'false', TRUST_PROXY_HOPS: '0', ACCESS_LOG_FILE: '', SOLD_OUT_DAYS: '3', MPESA_ENV: 'sandbox', MPESA_TILL: '',
+  MPESA_BASE_URL: `http://127.0.0.1:${mpesa.server.address().port}`,
+  MPESA_CONSUMER_KEY: 'k', MPESA_CONSUMER_SECRET: 's', MPESA_SHORTCODE: '174379', MPESA_PASSKEY: 'p',
+  MPESA_CALLBACK_SECRET: 'test-callback-secret-0123456789',
+});
+
+const { config } = await import('../src/config.js');
+const db = await import('../src/db.js');
+const { createApp } = await import('../src/app.js');
+const events = await import('../src/events.js');
+const crypto = await import('../src/security/crypto.js');
+
+export async function start() {
+  await db.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
+  await db.migrate();
+  await events.startListener();
+  const server = createApp().listen(0);
+  await new Promise((r) => server.once('listening', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  config.publicUrl = base;
+  return {
+    base, db, mpesa, crypto, config,
+    async stop() { await events.stopListener(); server.closeAllConnections(); server.close(); mpesa.server.close(); await db.pool.end(); },
+  };
+}
+
+// A tiny browser: remembers cookies and the CSRF token.
+export function browser(base) {
+  const jar = new Map();
+  const b = {
+    csrf: '',
+    jar,
+    async req(method, path, { body, file, type = 'image/png', headers = {} } = {}) {
+      const h = { origin: base, cookie: [...jar].map((c) => c.join('=')).join('; '), 'x-csrf-token': b.csrf, ...headers };
+      if (body) h['content-type'] = 'application/json';
+      if (file) h['content-type'] = type;
+      const r = await fetch(base + path, { method, headers: h, redirect: 'manual', body: file || (body && (typeof body === 'string' ? body : JSON.stringify(body))) });
+      for (const c of r.headers.getSetCookie()) { const [k, v] = c.split(';')[0].split('='); v ? jar.set(k, v) : jar.delete(k); }
+      const buf = Buffer.from(await r.arrayBuffer());
+      let data = buf;
+      if (r.headers.get('content-type')?.includes('json')) data = JSON.parse(buf);
+      if (data?.csrf) b.csrf = data.csrf;
+      return { status: r.status, data, headers: r.headers };
+    },
+    get: (p, o) => b.req('GET', p, o), post: (p, body, o) => b.req('POST', p, { body, ...o }), put: (p, body, o) => b.req('PUT', p, { body, ...o }), del: (p) => b.req('DELETE', p),
+  };
+  return b;
+}

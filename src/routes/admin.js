@@ -1,0 +1,208 @@
+// Everything on the admin side. Each route states who may use it: "staff" or "owner".
+import express, { Router } from 'express';
+import { query, one, many, tx } from '../db.js';
+import { staff, owner, audit } from '../auth.js';
+import { limit } from '../security/http.js';
+import * as v from '../security/validate.js';
+import { productImages } from '../images.js';
+import { closeOrder, recheck, markRefundDue, postMessage } from '../orders.js';
+import { openStream, publish } from '../events.js';
+import { imageUrl, threadMessages, afterParam } from './shop.js';
+
+export const admin = Router();
+const upload = express.raw({ type: ['image/jpeg', 'image/png', 'image/webp'], limit: '8mb' });
+const MAX_PHOTOS = 10;
+const changed = () => new v.HttpError(409, 'Another admin changed this just now. Reload and try again.');
+
+// ---------- categories ----------
+admin.post('/api/admin/categories', staff, async (req, res) => {
+  const name = v.str(req.body.name, 'Category name', { min: 2, max: 40 });
+  const row = await one('INSERT INTO categories (name) VALUES ($1) ON CONFLICT DO NOTHING RETURNING id', [name]);
+  if (!row) throw new v.HttpError(409, 'That category already exists');
+  await audit(req, 'category.created', name);
+  res.status(201).json(row);
+});
+admin.delete('/api/admin/categories/:id', staff, async (req, res) => {
+  const categoryId = v.id(req.params.id);
+  const done = await query('DELETE FROM categories c WHERE id = $1 AND NOT EXISTS (SELECT 1 FROM items WHERE category_id = c.id)', [categoryId]);
+  if (!done.rowCount) throw new v.HttpError(409, 'Only an empty category can be deleted');
+  await audit(req, 'category.deleted', categoryId);
+  res.sendStatus(204);
+});
+
+// ---------- items ----------
+const itemInput = (b) => ({
+  categoryId: v.id(b.categoryId),
+  title: v.str(b.title, 'Title', { min: 3, max: 100 }),
+  description: v.str(b.description, 'Main description', { min: 10, max: 4000, multiline: true }), // compulsory
+  keywords: v.str(b.keywords, 'Search words', { max: 200 }),
+  price: v.int(b.price, 'Price (KES)', 1, 250000),
+  stock: v.int(b.stock, 'Quantity', 0, 100000),
+  status: ['draft', 'published'].includes(b.status) ? b.status : 'draft',
+});
+const ensureCategory = async (categoryId) => {
+  if (!(await one('SELECT 1 FROM categories WHERE id = $1', [categoryId]))) throw new v.HttpError(400, 'Choose a category');
+};
+
+admin.get('/api/admin/items', staff, async (req, res) => {
+  const before = req.query.before ? v.id(req.query.before) : Number.MAX_SAFE_INTEGER;
+  const q = v.str(req.query.q, 'Search', { max: 80 });
+  res.json(await many(
+    `SELECT i.id, i.title, i.price_kes AS price, i.stock, i.reserved, i.status, c.name AS category,
+            (SELECT count(*)::int FROM item_images WHERE item_id = i.id) AS photos
+       FROM items i JOIN categories c ON c.id = i.category_id
+      WHERE i.id < $1 AND ($2 = '' OR position(lower($2) in lower(i.title)) > 0) ORDER BY i.id DESC LIMIT 50`, [before, q]));
+});
+admin.get('/api/admin/items/:id', staff, async (req, res) => {
+  const itemId = v.id(req.params.id);
+  const item = await one(`SELECT id, category_id AS "categoryId", title, description, keywords, price_kes AS price, stock, reserved, status, version FROM items WHERE id = $1`, [itemId]);
+  if (!item) throw new v.HttpError(404, 'Item not found');
+  const images = await many('SELECT id, description FROM item_images WHERE item_id = $1 ORDER BY id', [itemId]);
+  item.images = images.map((i) => ({ id: i.id, description: i.description, url: imageUrl(i.id, 'thumb') }));
+  res.json(item);
+});
+admin.post('/api/admin/items', staff, async (req, res) => {
+  const i = itemInput(req.body);
+  await ensureCategory(i.categoryId);
+  const row = await one(
+    `INSERT INTO items (category_id, title, description, keywords, price_kes, stock, status, created_by, sold_out_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8, CASE WHEN $6::int = 0 THEN now() END) RETURNING id, version`,
+    [i.categoryId, i.title, i.description, i.keywords, i.price, i.stock, i.status, req.user.id]);
+  await audit(req, 'item.created', row.id);
+  res.status(201).json(row);
+});
+admin.put('/api/admin/items/:id', staff, async (req, res) => {
+  const itemId = v.id(req.params.id);
+  const i = itemInput(req.body);
+  const version = v.int(req.body.version, 'version', 1, 1e9);
+  await ensureCategory(i.categoryId);
+  // Admins cannot mark anything "sold": only a confirmed M-Pesa payment starts the sold-out countdown.
+  // Setting quantity to 0 by hand therefore hides the item as a draft instead.
+  const row = await one(
+    `UPDATE items SET category_id=$3, title=$4, description=$5, keywords=$6, price_kes=$7, stock=$8,
+            status = CASE WHEN $8::int = 0 AND sold_out_at IS NULL THEN 'draft' ELSE $9 END,
+            sold_out_at = CASE WHEN $8::int > 0 THEN NULL ELSE sold_out_at END, version = version + 1
+      WHERE id=$1 AND version=$2 AND reserved <= $8 RETURNING version`,
+    [itemId, version, i.categoryId, i.title, i.description, i.keywords, i.price, i.stock, i.status]);
+  if (!row) throw changed();
+  await audit(req, 'item.updated', itemId);
+  res.json(row);
+});
+admin.delete('/api/admin/items/:id', staff, async (req, res) => {
+  const itemId = v.id(req.params.id);
+  // Soft delete keeps the history of past orders intact.
+  const done = await query(`UPDATE items SET status = 'removed', version = version + 1 WHERE id = $1 AND reserved = 0`, [itemId]);
+  if (!done.rowCount) throw new v.HttpError(409, 'A customer is paying for this item right now');
+  await audit(req, 'item.removed', itemId);
+  res.sendStatus(204);
+});
+
+admin.post('/api/admin/items/:id/images', staff, limit('upload', 200, 3600), upload, async (req, res) => {
+  const itemId = v.id(req.params.id);
+  const description = v.str(req.query.description, 'Photo description', { max: 300 }); // optional
+  const pictures = await productImages(req.body);
+  const row = await tx(async (db) => {
+    const { rows: [item] } = await db.query('SELECT id FROM items WHERE id = $1 FOR UPDATE', [itemId]);
+    if (!item) throw new v.HttpError(404, 'Item not found');
+    const { rows: [c] } = await db.query('SELECT count(*)::int AS n FROM item_images WHERE item_id = $1', [itemId]);
+    if (c.n >= MAX_PHOTOS) throw new v.HttpError(409, `An item can have at most ${MAX_PHOTOS} photos`);
+    return (await db.query('INSERT INTO item_images (item_id, description, full_img, thumb_img, blur_img) VALUES ($1,$2,$3,$4,$5) RETURNING id',
+      [itemId, description, pictures.full, pictures.thumb, pictures.blur])).rows[0];
+  });
+  await audit(req, 'item.photo_added', itemId);
+  res.status(201).json(row);
+});
+admin.patch('/api/admin/images/:id', staff, async (req, res) => {
+  await query('UPDATE item_images SET description = $2 WHERE id = $1', [v.id(req.params.id), v.str(req.body.description, 'Photo description', { max: 300 })]);
+  res.sendStatus(204);
+});
+admin.delete('/api/admin/images/:id', staff, async (req, res) => {
+  const imageId = v.id(req.params.id);
+  await query('DELETE FROM item_images WHERE id = $1', [imageId]);
+  await audit(req, 'item.photo_removed', imageId);
+  res.sendStatus(204);
+});
+
+// ---------- orders ----------
+admin.get('/api/admin/orders', staff, async (req, res) => {
+  const before = req.query.before ? v.id(req.query.before) : Number.MAX_SAFE_INTEGER;
+  // open=1 lists everything still needing action, however old.
+  const filter = req.query.open ? `(o.status IN ('review','refund_due') OR (o.status = 'paid' AND o.fulfilled_at IS NULL))` : 'true';
+  res.json(await many(
+    `SELECT o.id, o.ref, o.status, o.amount_kes AS amount, o.phone, o.delivery, o.receipt, o.note, o.created_at AS "createdAt",
+            o.fulfilled_at AS "fulfilledAt", i.title, u.name AS customer, u.id AS "clientId"
+       FROM orders o JOIN items i ON i.id = o.item_id JOIN users u ON u.id = o.user_id
+      WHERE o.id < $1 AND ${filter} ORDER BY o.id DESC LIMIT ${req.query.open ? 500 : 50}`, [before]));
+});
+// Note what is missing: there is no "mark as paid" button. A sale happens only through the app.
+admin.post('/api/admin/orders/:id/:action', staff, limit('order-action', 60, 600), async (req, res) => {
+  const orderId = v.id(req.params.id);
+  const { action } = req.params;
+  let result = 'done';
+  if (action === 'recheck') result = await recheck(orderId);
+  else if (action === 'release') {
+    if (!(await closeOrder(orderId, 'failed', 'Closed by admin after checking M-Pesa', ['review']))) throw changed();
+  } else if (action === 'owe-refund') {
+    if (!(await markRefundDue(orderId))) throw changed();
+  } else if (action === 'fulfil') {
+    if (!(await query(`UPDATE orders SET fulfilled_at = now() WHERE id = $1 AND status = 'paid' AND fulfilled_at IS NULL`, [orderId])).rowCount) throw changed();
+  } else if (action === 'refunded') {
+    if (!(await query(`UPDATE orders SET status = 'refunded' WHERE id = $1 AND status = 'refund_due'`, [orderId])).rowCount) throw changed();
+  } else throw new v.HttpError(404, 'Not found');
+  await audit(req, `order.${action}`, orderId);
+  res.json({ result });
+});
+
+// ---------- chat ----------
+admin.get('/api/admin/threads', staff, async (req, res) => {
+  res.json(await many(
+    `SELECT t.client_id AS "clientId", u.name, m.body AS last, m.created_at AS at, (t.last_id > t.staff_read_id AND NOT m.from_staff) AS unread
+       FROM threads t JOIN users u ON u.id = t.client_id JOIN messages m ON m.id = t.last_id
+      ORDER BY t.last_id DESC LIMIT 100`));
+});
+admin.get('/api/admin/threads/:id', staff, async (req, res) => {
+  const clientId = v.id(req.params.id);
+  const messages = await threadMessages(clientId, afterParam(req.query.after));
+  if (messages.length) await query('UPDATE threads SET staff_read_id = greatest(staff_read_id, $2) WHERE client_id = $1', [clientId, messages.at(-1).id]);
+  res.json(messages);
+});
+admin.post('/api/admin/threads/:id', staff, limit('staff-chat', 60, 60), async (req, res) => {
+  const clientId = v.id(req.params.id);
+  if (!(await one(`SELECT 1 FROM users WHERE id = $1 AND kind = 'client'`, [clientId]))) throw new v.HttpError(404, 'Customer not found');
+  const body = v.str(req.body.body, 'Message', { min: 1, max: 2000, multiline: true });
+  await tx((db) => postMessage(db, { clientId, senderId: req.user.id, fromStaff: true, body }));
+  res.sendStatus(201);
+});
+admin.get('/api/admin/events', staff, openStream);
+
+// ---------- main admin only ----------
+admin.get('/api/admin/staff', owner, async (req, res) => {
+  res.json(await many(`SELECT id, name, email, role, status, totp_enabled AS "twoStep", (email_verified_at IS NOT NULL) AS confirmed, created_at AS "createdAt" FROM users WHERE kind = 'staff' ORDER BY id LIMIT 500`));
+});
+const MOVES = {
+  approve: { from: ['pending'], to: 'active' },
+  suspend: { from: ['active'], to: 'suspended' },
+  restore: { from: ['suspended'], to: 'active' },
+  remove: { from: ['pending', 'active', 'suspended'], to: 'removed' },
+};
+admin.post('/api/admin/staff/:id/:action', owner, async (req, res) => {
+  const userId = v.id(req.params.id);
+  const move = Object.hasOwn(MOVES, req.params.action) && MOVES[req.params.action];
+  if (!move) throw new v.HttpError(404, 'Not found');
+  await tx(async (db) => {
+    const done = await db.query(`UPDATE users SET status = $2 WHERE id = $1 AND kind = 'staff' AND role = 'admin' AND status = ANY($3)
+      AND ($2 <> 'active' OR email_verified_at IS NOT NULL)`, [userId, move.to, move.from]);
+    if (!done.rowCount) throw changed();
+    if (move.to !== 'active') {
+      await db.query('DELETE FROM sessions WHERE user_id = $1', [userId]);
+      await publish({ type: 'revoke', userId }, db);
+    }
+    // A removed admin's email is freed, so they could be invited again with a fresh account.
+    if (move.to === 'removed') await db.query(`UPDATE users SET email = email || '.removed.' || id, totp_secret = NULL WHERE id = $1`, [userId]);
+  });
+  await audit(req, `admin.${req.params.action}`, userId);
+  res.sendStatus(204);
+});
+admin.get('/api/admin/audit', owner, async (req, res) => {
+  res.json(await many(`SELECT a.action, a.target, a.ip, a.at, u.name AS actor FROM audit_log a LEFT JOIN users u ON u.id = a.actor_id ORDER BY a.id DESC LIMIT 200`));
+});

@@ -1,0 +1,74 @@
+/* Colours live in variables, so a theme is just a different set of values.
+   Light (default): white, black text, soft green = accent, soft orange = secondary. */
+:root { --bg:#fff; --surface:#f6f9f6; --ink:#111; --muted:#4d5651; --line:#dfe6e0; --accent:#9ed3ac; --accent-soft:#e6f4ea; --second:#f8c08a; --second-soft:#fdeede; --on:#111; --danger:#a3241b; --link:#1d6b39; color-scheme:light; }
+:root[data-theme="dark"] { --bg:#111613; --surface:#1a221d; --ink:#edf3ee; --muted:#a9b6ad; --line:#2d3931; --accent:#86c897; --accent-soft:#1f3326; --second:#eaa866; --second-soft:#3a2b1c; --on:#101411; --danger:#ff9a90; --link:#9bdcad; color-scheme:dark; }
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:1rem/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;min-height:100vh;display:flex;flex-direction:column}
+main{width:100%;max-width:1140px;margin:0 auto;padding:1rem;flex:1}
+a{color:var(--link)}
+h1{font-size:clamp(1.5rem,4vw,2.2rem);margin:.5rem 0 1rem;letter-spacing:-.02em}
+h2{font-size:1.2rem;margin:1.5rem 0 .6rem}
+img{max-width:100%;display:block}
+:focus-visible{outline:3px solid var(--second);outline-offset:2px}
+header{position:sticky;top:0;z-index:5;background:var(--bg);border-bottom:3px solid var(--accent)}
+.bar{max-width:1140px;margin:0 auto;padding:.6rem 1rem;display:flex;gap:.5rem;align-items:center;flex-wrap:wrap}
+.brand{font-weight:800;font-size:1.3rem;color:var(--ink);text-decoration:none;margin-right:auto}
+.brand span{background:var(--second);color:var(--on);border-radius:6px;padding:0 .35rem;margin-right:.3rem}
+nav{display:flex;gap:.25rem;flex-wrap:wrap;align-items:center}
+nav a{color:var(--ink);text-decoration:none;padding:.4rem .65rem;border-radius:999px}
+nav a[aria-current="page"]{background:var(--accent-soft)}
+button,.button{font:inherit;font-weight:600;cursor:pointer;border:1px solid transparent;border-radius:999px;padding:.55rem 1.1rem;background:var(--accent);color:var(--on);text-decoration:none;display:inline-block}
+button:hover{filter:brightness(.96)} button:disabled{opacity:.55;cursor:wait}
+.second{background:var(--second)}
+.ghost{background:transparent;border-color:var(--line);color:var(--ink)}
+.danger{background:transparent;border-color:var(--danger);color:var(--danger)}
+input,select,textarea{font:inherit;width:100%;padding:.55rem .7rem;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--ink)}
+textarea{min-height:6rem;resize:vertical}
+label{display:block;font-weight:600;margin:.7rem 0 .25rem}
+.hint,.muted{color:var(--muted);font-size:.9rem}
+.panel{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:1.2rem}
+.narrow{max-width:430px;margin:1.5rem auto}
+.row{display:flex;gap:.5rem;flex-wrap:wrap;align-items:center}
+.row>.grow{flex:1;min-width:12rem}
+.actions{margin-top:1rem}
+.error{color:var(--danger);font-weight:600;min-height:1.5rem;margin:.5rem 0 0}
+.hero{background:linear-gradient(120deg,var(--accent-soft),var(--second-soft));border-radius:20px;padding:1.5rem;margin-bottom:1rem}
+.hero p{margin:.2rem 0 1rem}
+.chips{display:flex;gap:.4rem;overflow-x:auto;padding:.4rem 0 .8rem}
+.chips button{white-space:nowrap}
+.chips button:not([aria-pressed="true"]){background:var(--surface);border-color:var(--line);color:var(--ink)}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:.9rem}
+.card{border:1px solid var(--line);border-radius:16px;overflow:hidden;text-decoration:none;color:var(--ink);background:var(--surface);transition:transform .15s}
+.card:hover{transform:translateY(-3px)}
+.card .body{padding:.6rem .75rem}
+.photo{position:relative;aspect-ratio:1;background:var(--line);overflow:hidden}
+.photo img{width:100%;height:100%;object-fit:cover}
+.sold::after{content:"OUT OF STOCK";position:absolute;inset:0;display:grid;place-items:center;text-align:center;color:#fff;font-weight:800;letter-spacing:.08em;background:rgba(0,0,0,.35);text-shadow:0 1px 4px #000}
+.price{font-weight:800}
+.two{display:grid;gap:1.5rem;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr)}
+@media(max-width:760px){.two{grid-template-columns:1fr}}
+.big{border-radius:16px;aspect-ratio:1}
+.big img{object-fit:contain}
+.thumbs{display:flex;gap:.4rem;flex-wrap:wrap;margin-top:.5rem}
+.thumbs button{padding:0;width:68px;height:68px;border-radius:10px;overflow:hidden;border:2px solid var(--line);background:none}
+.thumbs button[aria-pressed="true"]{border-color:var(--second)}
+.thumbs img{width:100%;height:100%;object-fit:cover}
+.pre{white-space:pre-wrap;overflow-wrap:anywhere}
+.list{list-style:none;padding:0;margin:0;display:grid;gap:.6rem}
+.list>li{border:1px solid var(--line);border-radius:12px;padding:.7rem .9rem;background:var(--surface);overflow-wrap:anywhere}
+.tag{display:inline-block;border-radius:999px;padding:0 .6rem;background:var(--second-soft);font-size:.85rem;font-weight:600}
+.tag.paid,.tag.active,.tag.published{background:var(--accent-soft)}
+.avatar{width:36px;height:36px;border-radius:50%;object-fit:cover;flex:none}
+.avatar.large{width:96px;height:96px}
+.chat{display:flex;flex-direction:column;gap:.6rem;height:55vh;overflow-y:auto;border:1px solid var(--line);border-radius:16px;padding:.8rem}
+.msg{display:flex;gap:.5rem;max-width:85%;align-items:flex-end}
+.msg div{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:.45rem .75rem}
+.msg.mine{align-self:flex-end;flex-direction:row-reverse}
+.msg.mine div{background:var(--accent-soft)}
+.safety{background:var(--second-soft);border-radius:10px;padding:.5rem .8rem;margin-bottom:.6rem;font-size:.9rem}
+.qr{width:200px;height:200px;background:#fff;border-radius:8px}
+code{background:var(--second-soft);border-radius:6px;padding:.1rem .35rem;overflow-wrap:anywhere}
+footer{border-top:1px solid var(--line);padding:1.2rem 1rem;text-align:center;color:var(--muted)}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+.thumbs.soldout button{position:relative}
+.thumbs.soldout button::after{content:"SOLD";position:absolute;inset:0;display:grid;place-items:center;color:#fff;font-size:.75rem;font-weight:800;background:rgba(0,0,0,.35)}
