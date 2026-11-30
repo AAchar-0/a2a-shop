@@ -94,6 +94,20 @@ BEGIN
     ALTER TABLE items ADD COLUMN pending jsonb;
   END IF;
 END $$;
+-- Prices set in US dollars or pounds. price_kes is always what M-Pesa charges; for these items it follows the rate.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                  WHERE table_schema = current_schema() AND table_name = 'items' AND column_name = 'price_currency') THEN
+    ALTER TABLE items ADD COLUMN price_currency text NOT NULL DEFAULT 'KES' CHECK (price_currency IN ('KES','USD','GBP'));
+    ALTER TABLE items ADD COLUMN price_amount numeric(12,2) CHECK (price_amount > 0);
+  END IF;
+END $$;
+CREATE TABLE IF NOT EXISTS fx_rates (
+  code       text PRIMARY KEY CHECK (code IN ('USD','GBP')),
+  kes        numeric(14,6) NOT NULL CHECK (kes > 0),   -- how many shillings one unit is worth
+  fetched_at timestamptz NOT NULL DEFAULT now()
+);
 CREATE INDEX IF NOT EXISTS items_search ON items USING gin (search);
 CREATE INDEX IF NOT EXISTS items_public ON items (id DESC) WHERE status = 'published';
 CREATE INDEX IF NOT EXISTS items_price  ON items (price_kes, id) WHERE status = 'published';

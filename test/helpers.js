@@ -2,12 +2,14 @@
 import http from 'node:http';
 import { existsSync } from 'node:fs';
 
-const mpesa = { query: { ResultCode: '0' }, push: null, pushes: [], server: null };
+const mpesa = { query: { ResultCode: '0' }, push: null, pushes: [], server: null,
+  rates: { result: 'success', rates: { USD: 1 / 130, GBP: 1 / 170 } } };
 mpesa.server = http.createServer((req, res) => {
   let body = '';
   req.on('data', (c) => (body += c));
   req.on('end', () => {
     const send = (s, d) => { res.writeHead(s, { 'content-type': 'application/json' }); res.end(JSON.stringify(d)); };
+    if (req.url === '/rates') return send(200, mpesa.rates); // made-up exchange rates
     if (req.url.startsWith('/oauth')) return send(200, { access_token: 't', expires_in: '3599' });
     if (req.url.endsWith('processrequest')) {
       if (mpesa.push) return send(...mpesa.push);
@@ -35,6 +37,7 @@ Object.assign(process.env, {
   NODE_ENV: 'test',
   DATABASE_URL: testUrl, APP_KEY: Buffer.alloc(32, 7).toString('base64'), REQUIRE_VERIFIED_EMAIL: 'false', TRUST_PROXY_HOPS: '0', ACCESS_LOG_FILE: '', SOLD_OUT_DAYS: '3', MPESA_ENV: 'sandbox', MPESA_TILL: '',
   MPESA_BASE_URL: `http://127.0.0.1:${mpesa.server.address().port}`,
+  RATES_URL: `http://127.0.0.1:${mpesa.server.address().port}/rates`,
   MPESA_CONSUMER_KEY: 'k', MPESA_CONSUMER_SECRET: 's', MPESA_SHORTCODE: '174379', MPESA_PASSKEY: 'p',
   MPESA_CALLBACK_SECRET: 'test-callback-secret-0123456789',
 });

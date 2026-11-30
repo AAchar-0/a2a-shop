@@ -40,6 +40,8 @@ export const config = {
   accessLogFile: env.ACCESS_LOG_FILE || '',
   portfolioUrl: env.PORTFOLIO_URL || 'https://aachar-0.github.io/',
   sourceUrl: env.SOURCE_URL || 'https://github.com/AAchar-0/a2a-shop',
+  // RATES_URL exists only so automated tests can use made-up rates. It is ignored in production.
+  ratesUrl: (!production && env.RATES_URL) || 'https://open.er-api.com/v6/latest/KES',
   mail: { brevoKey: env.BREVO_API_KEY || '', from: env.MAIL_FROM || '' },
   mpesa: {
     env: mpesaEnv,

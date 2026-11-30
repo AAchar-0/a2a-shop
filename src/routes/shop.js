@@ -8,6 +8,7 @@ import { safeEqual } from '../security/crypto.js';
 import * as v from '../security/validate.js';
 import { VISIBLE, createOrder, handleCallback, postMessage } from '../orders.js';
 import { openStream } from '../events.js';
+import { getRates } from '../rates.js';
 
 export const shop = Router();
 
@@ -17,6 +18,11 @@ shop.get('/api/config', (req, res) => res.json({
   portfolioUrl: config.portfolioUrl, sourceUrl: config.sourceUrl, soldOutDays: config.soldOutDays,
   payments: mpesaConfigured(), paymentsTestMode: config.mpesa.env === 'sandbox',
 }));
+
+shop.get('/api/rates', async (req, res) => {
+  res.set('Cache-Control', 'public, max-age=300');
+  res.json(await getRates());
+});
 
 shop.get('/api/categories', async (req, res) => {
   res.set('Cache-Control', 'public, max-age=30');
@@ -62,7 +68,7 @@ shop.get('/api/items', async (req, res) => {
 shop.get('/api/items/:id', async (req, res) => {
   const itemId = v.id(req.params.id);
   const row = await one(
-    `SELECT i.id, i.title, i.description, i.price_kes AS price, (i.stock = 0) AS "soldOut",
+    `SELECT i.id, i.title, i.description, i.price_kes AS price, i.price_currency AS currency, i.price_amount::float AS amount, (i.stock = 0) AS "soldOut",
             (i.stock > 0 AND i.stock = i.reserved) AS "onHold", c.id AS "categoryId", c.name AS category,
             i.action_label AS "actionLabel", i.action_url AS "actionUrl"
        FROM items i JOIN categories c ON c.id = i.category_id WHERE i.id = $1 AND ${VISIBLE()}`, [itemId]);
@@ -105,6 +111,7 @@ shop.post('/api/orders', client, limit('order', 10, 600), async (req, res) => {
   if (config.requireVerifiedEmail && !req.user.email_verified_at) throw new v.HttpError(403, 'Confirm your email first');
   const input = {
     itemId: v.id(req.body.itemId), phone: v.phone(req.body.phone),
+    expected: req.body.expected ? v.int(req.body.expected, 'Price', 1, 250000) : null, // the price the customer saw
     delivery: v.str(req.body.delivery, 'Delivery details', { min: 3, max: 300, multiline: true }),
   };
   // Nobody can flood one phone with PIN prompts, even using many accounts.

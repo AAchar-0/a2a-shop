@@ -2,6 +2,7 @@
 import { query } from './db.js';
 import { config } from './config.js';
 import { reconcile } from './orders.js';
+import { refreshRates } from './rates.js';
 
 export async function sweep() {
   // Sold-out items are already hidden by the queries after the set number of days; this makes it permanent.
@@ -13,7 +14,8 @@ export async function sweep() {
 }
 export function startJobs() {
   const safe = (name, fn) => () => fn().catch((e) => console.error(`${name} job:`, e.message));
-  const timers = [setInterval(safe('payments', reconcile), 15_000), setInterval(safe('cleanup', sweep), 10 * 60_000)];
+  const timers = [setInterval(safe('payments', reconcile), 15_000), setInterval(safe('cleanup', sweep), 10 * 60_000), setInterval(safe('rates', refreshRates), 15 * 60_000)];
+  safe('rates', refreshRates)();
   safe('cleanup', sweep)();
   return () => timers.forEach(clearInterval);
 }

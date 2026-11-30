@@ -1,5 +1,5 @@
 // The admin side. The server checks every action; hiding a button here is only for convenience.
-import { h, api, session, money, when, form, field, act, avatar, footer, chatBox } from './lib.js';
+import { h, api, session, money, when, form, field, act, avatar, footer, chatBox, codeField, foreign, SIGNS, ratesCredit } from './lib.js';
 
 const view = document.getElementById('view');
 const nav = document.getElementById('nav');
@@ -12,17 +12,32 @@ const go = (hash) => { if (location.hash === hash) route(); else location.hash =
 
 function signedOut() {
   nav.replaceChildren();
+  // Step 1: email and password only. The code squares appear after those are right.
   const login = form([
     field('Email', 'email', { type: 'email', required: true, autocomplete: 'username' }),
     field('Password', 'password', { type: 'password', required: true, autocomplete: 'current-password' }),
-    field('6-digit code or recovery code', 'code', { autocomplete: 'one-time-code', maxlength: '20', hint: 'Leave empty the first time you sign in.' }),
-  ], 'Sign in', async (f) => { await api('/api/admin/auth/login', { method: 'POST', body: f }); await start(); });
+  ], 'Sign in', async (f) => {
+    const r = await api('/api/admin/auth/login', { method: 'POST', body: f });
+    if (r.codeRequired) return askCode(f);
+    await start();
+  });
   const request = form([
     field('Name', 'name', { required: true }), field('Email', 'email', { type: 'email', required: true }),
     field('Password', 'password', { type: 'password', required: true, minlength: '12', autocomplete: 'new-password', hint: 'At least 12 characters.' }),
   ], 'Request access', async (f, el) => { const r = await api('/api/admin/auth/request', { method: 'POST', body: f }); el.reset(); alert(r.message); });
   show(h('div', { class: 'narrow' }, h('div', { class: 'panel' }, h('h1', {}, 'Admin sign in'), login),
     h('details', {}, h('summary', {}, 'New admin? Request access'), h('div', { class: 'panel' }, request))));
+}
+
+// Step 2: the code from the authenticator app (or one of the 12-character recovery codes).
+function askCode(credentials, recovery = false) {
+  const entry = form(codeField(recovery ? 'Recovery code' : '6-digit code from your authenticator app', recovery ? 12 : 6, { letters: recovery }), 'Confirm', async (f) => {
+    await api('/api/admin/auth/login', { method: 'POST', body: { ...credentials, ...f } });
+    await start();
+  });
+  show(h('div', { class: 'panel narrow' }, h('h1', {}, 'Enter your code'), entry,
+    h('p', { class: 'row' }, act(recovery ? 'Use the authenticator app' : 'Use a recovery code instead', () => askCode(credentials, !recovery)), act('Back', () => signedOut()))));
+  entry.querySelector('input').focus();
 }
 
 function confirmRequest(token) {
@@ -39,7 +54,7 @@ async function setupTwoStep() {
   show(h('div', { class: 'panel narrow' }, h('h1', {}, 'Set up two-step sign-in'),
     h('p', {}, 'Scan this with Google Authenticator, Microsoft Authenticator or a similar app, or type the key.'),
     h('img', { class: 'qr', src: qr, alt: 'Setup QR code' }), h('p', {}, h('code', {}, secret)),
-    form(field('6-digit code from the app', 'code', { required: true, inputmode: 'numeric', autocomplete: 'one-time-code' }), 'Turn on', async (f) => {
+    form(codeField('6-digit code from the app', 6), 'Turn on', async (f) => {
       const r = await api('/api/admin/auth/mfa/enable', { method: 'POST', body: f });
       session.csrf = r.csrf;
       show(h('div', { class: 'panel narrow' }, h('h1', {}, 'Save your recovery codes'),
@@ -49,6 +64,30 @@ async function setupTwoStep() {
 }
 
 // ---------- items ----------
+// Choose KES, $ or £, type the price, and see it in the other two at today's rate.
+async function priceField(data) {
+  const rates = await api('/api/rates').catch(() => ({ kes: {} }));
+  let currency = data.currency || 'KES';
+  const input = h('input', { id: 'price', name: 'price', type: 'number', required: true, min: '0.01', step: '0.01' });
+  input.value = (currency === 'KES' ? data.price : data.amount) ?? '';
+  const preview = h('div', { class: 'hint', 'aria-live': 'polite' });
+  const choices = ['KES', 'USD', 'GBP'].map((c) => h('label', { class: 'choice' },
+    h('input', { type: 'radio', name: 'currency', value: c, checked: c === currency, disabled: c !== 'KES' && !rates.kes[c] && c !== currency,
+      onchange: () => { currency = c; draw(); } }), h('span', {}, SIGNS[c])));
+  function draw() {
+    input.step = currency === 'KES' ? '1' : '0.01';
+    input.min = currency === 'KES' ? '1' : '0.01';
+    const kes = currency === 'KES' ? Number(input.value) : Number(input.value) * rates.kes[currency];
+    if (!rates.kes.USD) { preview.textContent = 'Exchange rates are not available right now, so use KES.'; return; }
+    const others = [currency !== 'KES' && money(Math.round(kes)), ...['USD', 'GBP'].filter((c) => c !== currency).map((c) => foreign(kes / rates.kes[c], c))].filter(Boolean);
+    preview.replaceChildren(Number(input.value) > 0 ? `About ${others.join(' or ')}. ` : 'Type a price to see it converted. ',
+      `Rates from ${when(rates.updatedAt)}. `, ratesCredit());
+  }
+  input.addEventListener('input', draw);
+  draw();
+  return [h('label', { for: 'price' }, 'Price'), h('div', { class: 'choices', role: 'radiogroup', 'aria-label': 'Price currency' }, choices), input, preview];
+}
+
 async function items() {
   const list = h('ul', { class: 'list' });
   const more = h('div', { class: 'actions' });
@@ -61,7 +100,7 @@ async function items() {
     if (!before) list.replaceChildren();
     list.append(...rows.map((i) => h('li', { class: 'row' },
       h('a', { class: 'grow', href: `#/item/${i.id}` }, i.title),
-      h('span', {}, `${money(i.price)} · ${i.category} · qty ${i.stock}${i.reserved ? ` (${i.reserved} being paid)` : ''} · ${i.photos} photos`),
+      h('span', {}, `${money(i.price)}${i.currency === 'KES' ? '' : ` (set as ${foreign(i.amount, i.currency)})`} · ${i.category} · qty ${i.stock}${i.reserved ? ` (${i.reserved} being paid)` : ''} · ${i.photos} photos`),
       h('span', { class: `tag ${i.status}` }, i.status), i.waiting && h('span', { class: 'tag' }, 'changes waiting'))));
     more.replaceChildren(rows.length === 50 ? act('Show more', () => load(rows.at(-1).id)) : '');
   }
@@ -77,7 +116,9 @@ async function item(arg) {
   const data = isNew ? { stock: 1, status: 'draft', images: [], categoryId: categories[0].id } : await api(`/api/admin/items/${arg}`);
   // Changes saved in view only mode fill the form, ready for someone who may publish.
   const waiting = data.pending;
-  if (waiting) { const { by, ...fields } = waiting; Object.assign(data, fields); }
+  // (Changes saved before prices had a currency are in shillings.)
+  if (waiting) { const { by, ...fields } = waiting; Object.assign(data, { currency: 'KES', amount: null }, fields); }
+  const price = await priceField(data);
   const details = form([
     field('Category', 'categoryId', { tag: 'select', options: categories.map((c) => [c.id, c.name]), value: String(data.categoryId) }),
     field('Title', 'title', { required: true, minlength: '3', maxlength: '100', value: data.title }),
@@ -85,7 +126,7 @@ async function item(arg) {
     field('Button text (optional)', 'actionLabel', { maxlength: '40', value: data.actionLabel, placeholder: 'View live website', hint: 'The words on an extra button customers see on this item.' }),
     field('Button link (optional)', 'actionUrl', { type: 'url', maxlength: '500', value: data.actionUrl, placeholder: 'https://', hint: 'Where the button takes them. It can be a website, an app, a download, an email (mailto:) or a phone number (tel:). Leave it empty and customers see no button.' }),
     field('Extra search words', 'keywords', { maxlength: '200', value: data.keywords, hint: 'For example: sneakers, size 42, leather' }),
-    field('Price (KES)', 'price', { type: 'number', required: true, min: '1', max: '250000', value: data.price }),
+    price,
     field('Quantity', 'stock', { type: 'number', required: true, min: '0', value: data.stock }),
     field('Visibility', 'status', { tag: 'select', options: [['draft', 'Draft (hidden)'], ['published', 'Published (customers see it)']], value: data.status === 'published' ? 'published' : 'draft' }),
   ], isNew ? 'Create item, then add photos' : 'Save changes', async (f) => {
@@ -151,9 +192,9 @@ async function orders() {
   });
   const list = (rows) => h('ul', { class: 'list' }, rows.map((o) => h('li', {},
     h('div', { class: 'row' }, h('strong', { class: 'grow' }, `${o.title} · ${money(o.amount)}`), h('span', { class: `tag ${o.status}` }, o.status.replace('_', ' '))),
-    h('div', { class: 'muted' }, `${o.ref} · ${o.customer} · ${o.phone} · ${when(o.createdAt)}${o.receipt ? ` · M-Pesa ${o.receipt}` : ''}${o.fulfilledAt ? ' · Delivered' : ''}`),
+    h('div', { class: 'muted' }, `${o.ref}${session.user.viewOnly ? ' · Customer details hidden' : ` · ${o.customer} · ${o.phone}`} · ${when(o.createdAt)}${o.receipt ? ` · M-Pesa ${o.receipt}` : ''}${o.fulfilledAt ? ' · Delivered' : ''}`),
     h('div', { class: 'pre' }, o.delivery), o.note && h('div', {}, o.note),
-    h('div', { class: 'row' }, h('a', { class: 'button ghost', href: `#/chat/${o.clientId}` }, 'Chat'),
+    h('div', { class: 'row' }, o.clientId && h('a', { class: 'button ghost', href: `#/chat/${o.clientId}` }, 'Chat'),
       o.status === 'paid' && !o.fulfilledAt && run(o, 'fulfil', 'Mark delivered'),
       ['pending', 'review', 'failed'].includes(o.status) && run(o, 'recheck', 'Check with M-Pesa'),
       o.status === 'review' && run(o, 'release', 'Close and free the item', 'Only do this if your M-Pesa statement shows NO money for this order. Continue?'),
@@ -240,6 +281,7 @@ async function start() {
   session.csrf = me.csrf || '';
   session.user = me.user && !me.setupRequired ? me.user : null;
   live?.close();
+  document.querySelector('header .home').hidden = !session.user;
   if (me.user && me.setupRequired) { nav.replaceChildren(); return setupTwoStep(); }
   if (session.user) {
     live = new EventSource('/api/admin/events');

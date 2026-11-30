@@ -97,9 +97,9 @@ accounts.post('/api/auth/forgot', limit('forgot', 5, 3600), async (req, res) => 
   const code = String(randomInt(1_000_000)).padStart(6, '0');
   await tx(async (db) => {
     await db.query(`DELETE FROM email_tokens WHERE user_id = $1 AND purpose = 'reset'`, [user.id]); // only the newest code works
-    await db.query(`INSERT INTO email_tokens VALUES ($1, $2, 'reset', now() + interval '15 minutes')`, [codeHash(user.id, code), user.id]);
+    await db.query(`INSERT INTO email_tokens VALUES ($1, $2, 'reset', now() + interval '10 minutes')`, [codeHash(user.id, code), user.id]);
   });
-  const sent = await sendMail(email, 'Your A2A Shop password code', `Your code is ${code}\nIt works once, for 15 minutes. If you did not ask for it, you can ignore this message.`);
+  const sent = await sendMail(email, 'Your A2A Shop password code', `Your code is ${code}\nIt works once, for 10 minutes. If you did not ask for it, you can ignore this message.`);
   if (!sent) return res.status(502).json({ error: 'We could not send the email just now. Please try again later.' });
   res.json({ message: `Check ${email} for your 6-digit code.` });
 });
@@ -159,8 +159,12 @@ accounts.post('/api/admin/auth/login', async (req, res) => {
   const user = await one(`SELECT *, (avatar IS NOT NULL) AS has_avatar FROM users WHERE lower(email) = $1 AND kind = 'staff'`, [email]);
   let ok = await verifyPassword(String(req.body.password || '').slice(0, 128), user?.password_hash);
   ok = ok && user.status === 'active';
+  const passwordRight = ok;
+  const code = String(req.body.code || '').replace(/\s/g, '').toUpperCase();
+  // Step 1 of 2: the password is right, so the page may now ask for the code. Nobody is signed in yet, and the
+  // attempt counters are deliberately not cleared, so codes cannot be guessed without limit.
+  if (ok && user.totp_enabled && !code) return res.json({ codeRequired: true });
   if (ok && user.totp_enabled) {
-    const code = String(req.body.code || '').replace(/\s/g, '').toUpperCase();
     const step = /^\d{6}$/.test(code) ? matchTotp(decrypt(user.totp_secret), code, user.totp_last_step) : 0;
     if (step) {
       // The WHERE clause makes sure a code is accepted only once, even if sent twice at the same moment.
@@ -169,7 +173,7 @@ accounts.post('/api/admin/auth/login', async (req, res) => {
       ok = (await query('DELETE FROM recovery_codes WHERE user_id = $1 AND code_hash = $2', [user.id, sha256(code)])).rowCount === 1;
     }
   }
-  if (!ok) { if (user) await audit(req, 'admin.login_failed', user.id, null); throw new v.HttpError(401, WRONG); }
+  if (!ok) { if (user) await audit(req, 'admin.login_failed', user.id, null); throw new v.HttpError(401, passwordRight ? 'That code is not correct or was already used. Wait for your app to show a new one.' : 'Email or password is not correct'); }
   await clearHits(`login:staff:${email}:${req.ip}`);
   rememberDevice(res, `staff:${email}`);
   await endSession(req, res, 'staff');
@@ -189,7 +193,9 @@ accounts.post('/api/admin/auth/mfa/setup', staffSetup, async (req, res) => {
   if (!req.user.mfa_pending) throw new v.HttpError(409, 'Two-step sign-in is already on');
   const secret = newTotpSecret();
   await query('UPDATE users SET totp_secret = $2 WHERE id = $1 AND NOT totp_enabled', [req.user.id, encrypt(secret)]);
-  const url = `otpauth://totp/A2A%20Shop:${encodeURIComponent(req.user.email)}?secret=${secret}&issuer=A2A%20Shop`;
+  // A different name for the copy on your own computer, so the two entries in the app cannot be mixed up.
+  const app = encodeURIComponent(config.production ? 'A2A Shop' : 'A2A Shop (this computer)');
+  const url = `otpauth://totp/${app}:${encodeURIComponent(req.user.email)}?secret=${secret}&issuer=${app}`;
   res.json({ secret, qr: await QRCode.toDataURL(url, { margin: 1 }) });
 });
 
@@ -239,7 +245,8 @@ accounts.get('/media/avatar/:id', async (req, res) => {
   const viewer = (await findSession(req, 'staff')) || null;
   const buyer = await findSession(req, 'client');
   const target = await one('SELECT kind, avatar FROM users WHERE id = $1', [targetId]);
-  const allowed = target && ((viewer && !viewer.mfa_pending) || (buyer && (buyer.id === targetId || target.kind === 'staff')));
+  // View only admins do not see customers' pictures.
+  const allowed = target && ((viewer && !viewer.mfa_pending && !(viewer.view_only && target.kind === 'client')) || (buyer && (buyer.id === targetId || target.kind === 'staff')));
   res.set('Cache-Control', 'private, no-cache');
   if (!allowed || !target.avatar) return res.redirect('/img/avatar.svg');
   res.type('image/webp').send(target.avatar);

@@ -7,7 +7,9 @@ import { HttpError } from './security/validate.js';
 // Clients and staff use different cookies, so one can never stand in for the other.
 const prefix = config.production ? '__Host-' : '';
 const COOKIE = { client: `${prefix}a2a_client`, staff: `${prefix}a2a_staff` };
-const LIFE = { client: { idleMin: 7 * 24 * 60, maxHours: 30 * 24 }, staff: { idleMin: 30, maxHours: 8 } };
+// People stay signed in on their device. idleMin: signed out after this long without visiting.
+// maxHours: signed out after this long whatever happens. Admins have the shorter limits.
+const LIFE = { client: { idleMin: 30 * 24 * 60, maxHours: 90 * 24 }, staff: { idleMin: 7 * 24 * 60, maxHours: 30 * 24 } };
 
 const cookieOptions = () => ({ httpOnly: true, secure: config.production, sameSite: 'strict', path: '/' });
 const readCookie = (req, name) => {
@@ -21,10 +23,11 @@ export const csrfFor = (token) => hmac(`csrf:${token}`);
 
 export async function startSession(res, user, { mfaPending = false } = {}) {
   const token = randomToken(); // a fresh token at every sign-in (prevents "session fixation")
+  const hours = mfaPending ? 1 : LIFE[user.kind].maxHours; // an unfinished sign-in does not last
   await query(
     `INSERT INTO sessions (token_hash, user_id, mfa_pending, expires_at) VALUES ($1, $2, $3, now() + make_interval(hours => $4))`,
-    [sha256(token), user.id, mfaPending, LIFE[user.kind].maxHours]);
-  res.cookie(COOKIE[user.kind], token, { ...cookieOptions(), maxAge: LIFE[user.kind].maxHours * 3600_000 });
+    [sha256(token), user.id, mfaPending, hours]);
+  res.cookie(COOKIE[user.kind], token, { ...cookieOptions(), maxAge: hours * 3600_000 });
   return csrfFor(token);
 }
 

@@ -53,7 +53,9 @@ test('main admin must set up two-step sign-in; codes cannot be replayed; recover
   ownerSecret = secret;
   const other = browser(app.base);
   const attempt = (c) => other.post('/api/admin/auth/login', { email: 'boss@example.com', password: PASS, code: c });
-  assert.equal((await attempt('')).status, 401);
+  const first = await attempt('');
+  assert.deepEqual(first.data, { codeRequired: true }, 'password alone only asks for the code');
+  assert.equal((await other.get('/api/admin/me')).data.user, null, 'and signs nobody in');
   const now = code(secret);
   assert.equal((await attempt(now)).status, 200);
   assert.equal((await attempt(now)).status, 401, 'same code twice');
@@ -367,10 +369,20 @@ test('view only admins can look but not change the live shop; their saved change
   const photo = (await owner.get(`/api/admin/items/${live}`)).data.images[0].id;
 
   // Reading works.
-  for (const path of ['/api/admin/items', `/api/admin/items/${live}`, '/api/admin/orders', '/api/admin/threads']) {
+  for (const path of ['/api/admin/items', `/api/admin/items/${live}`, '/api/admin/orders']) {
     assert.equal((await vic.get(path)).status, 200, path);
   }
   assert.equal((await vic.get('/api/admin/staff')).status, 403);
+  // Customers' personal details are never sent to them.
+  const orders = (await vic.get('/api/admin/orders')).data;
+  assert.ok(orders.length > 0);
+  for (const key of ['phone', 'delivery', 'receipt', 'note', 'customer', 'clientId']) assert.ok(orders.every((o) => !(key in o)), key);
+  const someone = (await one(`SELECT client_id FROM threads LIMIT 1`)).client_id;
+  assert.equal((await vic.get('/api/admin/threads')).status, 403);
+  assert.equal((await vic.get(`/api/admin/threads/${someone}`)).status, 403);
+  await app.db.query(`UPDATE users SET avatar = '\\x00' WHERE id = $1`, [someone]);
+  assert.equal((await vic.get(`/media/avatar/${someone}`)).status, 302, 'plain outline instead of the customer picture');
+  await app.db.query(`UPDATE users SET avatar = NULL WHERE id = $1`, [someone]);
   // Everything that changes the shop is refused.
   const annId = (await one(`SELECT id FROM users WHERE email = 'ann@example.com'`)).id;
   const refused = [
@@ -413,8 +425,41 @@ test('view only admins can look but not change the live shop; their saved change
   assert.equal((await owner.post(`/api/admin/staff/${ownerId}/view-only`)).status, 409, 'the main admin cannot be limited');
 });
 
+test('dollar and pound prices follow the exchange rate, and nobody is charged a price they did not see', async () => {
+  const { refreshRates } = await import('../src/rates.js');
+  await app.db.query('DELETE FROM rate_limits');
+  const body = { categoryId: 1, title: 'Wrist watch', description: 'A neat watch with a leather strap', price: 20, currency: 'USD', stock: 1, status: 'published' };
+  assert.equal((await owner.post('/api/admin/items', body)).status, 503, 'no rates yet');
+  await refreshRates({ force: true });
+  const id = (await owner.post('/api/admin/items', body)).data.id;
+  const seen = (await ann.get(`/api/items/${id}`)).data;
+  assert.deepEqual([seen.price, seen.currency, seen.amount], [2600, 'USD', 20]);
+  assert.equal((await owner.post('/api/admin/items', { ...body, price: 100000 })).status, 400, 'above the M-Pesa limit');
+
+  app.mpesa.rates = { result: 'success', rates: { USD: 1 / 140, GBP: 1 / 180 } };
+  await refreshRates({ force: true });
+  assert.equal((await ann.get(`/api/items/${id}`)).data.price, 2800);
+  const buyer = browser(app.base);
+  await buyer.post('/api/auth/register', { email: 'zed@example.com', name: 'Zed', password: PASS });
+  await buyer.post('/api/auth/login', { email: 'zed@example.com', password: PASS });
+  const stale = await buyer.post('/api/orders', { itemId: id, phone: '0799999999', delivery: 'Nairobi CBD pickup', expected: 2600 });
+  assert.equal(stale.status, 409);
+
+  app.mpesa.rates = { result: 'success', rates: { USD: 5, GBP: 5 } };
+  await assert.rejects(refreshRates({ force: true }), /unusable/, 'a nonsense rate is ignored');
+  assert.equal((await ann.get(`/api/items/${id}`)).data.price, 2800);
+  assert.equal((await ann.get('/api/rates')).data.kes.GBP, 180);
+});
+
+test('people stay signed in for days; admins for less than customers', async () => {
+  await app.db.query('DELETE FROM rate_limits');
+  const b = browser(app.base);
+  const r = await b.post('/api/auth/login', { email: 'zed@example.com', password: PASS });
+  assert.match(r.headers.getSetCookie().join(), /Max-Age=7776000/); // 90 days
+});
+
 test('live streams: sign-out signals do not crash the server, and do not keep an idle admin signed in', async () => {
-  await app.db.query(`UPDATE sessions SET last_seen = now() - interval '29 minutes' WHERE user_id IN (SELECT id FROM users WHERE kind = 'staff')`);
+  await app.db.query(`UPDATE sessions SET last_seen = now() - interval '6 days 23 hours 59 minutes' WHERE user_id IN (SELECT id FROM users WHERE kind = 'staff')`);
   const abort = new AbortController();
   const stream = await fetch(`${app.base}/api/admin/events`, { headers: { cookie: [...owner.jar].map((c) => c.join('=')).join('; ') }, signal: abort.signal });
   assert.equal(stream.status, 200);

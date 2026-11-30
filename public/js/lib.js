@@ -43,6 +43,25 @@ export async function api(path, { method = 'GET', body, file } = {}) {
 }
 
 export const money = (n) => `KES ${Number(n).toLocaleString('en-KE')}`;
+export const SIGNS = { KES: 'KES', USD: '$', GBP: '£' };
+export const foreign = (n, currency) => `${SIGNS[currency]}${Number(n).toLocaleString('en-GB', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+export const ratesCredit = () => h('a', { href: 'https://www.exchangerate-api.com', target: '_blank', rel: 'noopener noreferrer' }, 'Rates By Exchange Rate API');
+
+// A code typed into rounded squares, one square per character. One real (invisible) box lies on top, so
+// pasting, phone keyboards and screen readers work normally.
+export function codeField(label, length = 6, { letters = false } = {}) {
+  const id = `f${++ids}`;
+  const squares = Array.from({ length }, () => h('span', { class: 'square', 'aria-hidden': 'true' }));
+  const input = h('input', { id, name: 'code', required: true, autocomplete: 'one-time-code', inputmode: letters ? 'text' : 'numeric',
+    autocapitalize: 'characters', spellcheck: 'false', pattern: letters ? `[A-Z2-7]{${length}}` : `[0-9]{${length}}`, title: `${length} characters` });
+  const draw = () => {
+    input.value = input.value.toUpperCase().replace(letters ? /[^A-Z2-7]/g : /[^0-9]/g, '').slice(0, length);
+    squares.forEach((s, i) => { s.textContent = input.value[i] || ''; s.classList.toggle('next', i === Math.min(input.value.length, length - 1)); });
+  };
+  input.addEventListener('input', draw);
+  draw();
+  return [h('label', { for: id }, label), h('div', { class: 'code' }, squares, input)];
+}
 export const when = (d) => new Date(d).toLocaleString('en-KE', { dateStyle: 'medium', timeStyle: 'short' });
 export const avatar = (id, large) => h('img', { class: large ? 'avatar large' : 'avatar', src: id ? `/media/avatar/${id}` : '/img/avatar.svg', alt: 'Profile picture' });
 

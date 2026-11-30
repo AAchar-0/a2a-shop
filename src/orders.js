@@ -23,12 +23,14 @@ export async function postMessage(db, { clientId, senderId = null, fromStaff, bo
   return rows[0].id;
 }
 
-export async function createOrder(user, { itemId, phone, delivery }) {
+export async function createOrder(user, { itemId, phone, delivery, expected }) {
   // 1) Reserve one unit.
   const order = await tx(async (db) => {
     await db.query('SELECT pg_advisory_xact_lock(727002, $1)', [user.id % 2147483647]);
     const { rows: [item] } = await db.query(`SELECT id, price_kes, stock, reserved FROM items i WHERE id = $1 AND ${VISIBLE()} FOR UPDATE`, [itemId]);
     if (!item) throw new HttpError(404, 'This item is no longer available');
+    // Dollar and pound prices move with the exchange rate: never charge a different amount from the one shown.
+    if (expected && expected !== item.price_kes) throw new HttpError(409, 'The price has changed. Reload the page to see the new price.');
     if (item.stock - item.reserved < 1) throw new HttpError(409, item.stock === 0 ? 'Sorry, this item is out of stock' : 'Someone is paying for this item right now. Try again in a few minutes.');
     const { rows: [mine] } = await db.query(`SELECT count(*)::int AS n, count(*) FILTER (WHERE item_id = $2)::int AS same FROM orders WHERE user_id = $1 AND status = 'pending'`, [user.id, itemId]);
     if (mine.same > 0 || mine.n >= 2) throw new HttpError(409, 'Finish the payment prompt already on your phone first');

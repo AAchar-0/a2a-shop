@@ -8,6 +8,7 @@ import { productImages } from '../images.js';
 import { closeOrder, recheck, markRefundDue, postMessage } from '../orders.js';
 import { openStream, publish } from '../events.js';
 import { imageUrl, threadMessages, afterParam } from './shop.js';
+import { getRates } from '../rates.js';
 
 export const admin = Router();
 const upload = express.raw({ type: ['image/jpeg', 'image/png', 'image/webp'], limit: '8mb' });
@@ -45,12 +46,23 @@ function itemInput(b) {
     title: v.str(b.title, 'Title', { min: 3, max: 100 }),
     description: v.str(b.description, 'Main description', { min: 10, max: 4000, multiline: true }), // compulsory
     keywords: v.str(b.keywords, 'Search words', { max: 200 }),
-    price: v.int(b.price, 'Price (KES)', 1, 250000),
     stock: v.int(b.stock, 'Quantity', 0, 100000),
     status: ['draft', 'published'].includes(b.status) ? b.status : 'draft',
     actionUrl,
     actionLabel: actionUrl ? actionLabel : '',
   };
+}
+// The price can be given in shillings, US dollars or pounds. M-Pesa is always charged in shillings.
+async function priceInput(b) {
+  const currency = ['USD', 'GBP'].includes(b.currency) ? b.currency : 'KES';
+  if (currency === 'KES') return { currency, amount: null, price: v.int(b.price, 'Price (KES)', 1, 250000) };
+  const amount = Math.round(Number(b.price) * 100) / 100;
+  if (!(amount > 0 && amount <= 100000)) throw new v.HttpError(400, 'Enter a price');
+  const rate = (await getRates()).kes[currency];
+  if (!rate) throw new v.HttpError(503, 'Exchange rates are not available right now. Try again shortly, or give the price in KES.');
+  const price = Math.round(amount * rate);
+  if (price < 1 || price > 250000) throw new v.HttpError(400, 'In shillings the price must be between KES 1 and KES 250,000 (the M-Pesa limit)');
+  return { currency, amount, price };
 }
 const ensureCategory = async (categoryId) => {
   if (!(await one('SELECT 1 FROM categories WHERE id = $1', [categoryId]))) throw new v.HttpError(400, 'Choose a category');
@@ -60,14 +72,14 @@ admin.get('/api/admin/items', staff, async (req, res) => {
   const before = req.query.before ? v.id(req.query.before) : Number.MAX_SAFE_INTEGER;
   const q = v.str(req.query.q, 'Search', { max: 80 });
   res.json(await many(
-    `SELECT i.id, i.title, i.price_kes AS price, i.stock, i.reserved, i.status, c.name AS category, (i.pending IS NOT NULL) AS waiting,
+    `SELECT i.id, i.title, i.price_kes AS price, i.price_currency AS currency, i.price_amount::float AS amount, i.stock, i.reserved, i.status, c.name AS category, (i.pending IS NOT NULL) AS waiting,
             (SELECT count(*)::int FROM item_images WHERE item_id = i.id) AS photos
        FROM items i JOIN categories c ON c.id = i.category_id
       WHERE i.id < $1 AND ($2 = '' OR position(lower($2) in lower(i.title)) > 0) ORDER BY i.id DESC LIMIT 50`, [before, q]));
 });
 admin.get('/api/admin/items/:id', staff, async (req, res) => {
   const itemId = v.id(req.params.id);
-  const item = await one(`SELECT id, category_id AS "categoryId", title, description, keywords, action_label AS "actionLabel", action_url AS "actionUrl", price_kes AS price, stock, reserved, status, version, pending FROM items WHERE id = $1`, [itemId]);
+  const item = await one(`SELECT id, category_id AS "categoryId", title, description, keywords, action_label AS "actionLabel", action_url AS "actionUrl", price_kes AS price, price_currency AS currency, price_amount::float AS amount, stock, reserved, status, version, pending FROM items WHERE id = $1`, [itemId]);
   if (!item) throw new v.HttpError(404, 'Item not found');
   const images = await many('SELECT id, description FROM item_images WHERE item_id = $1 ORDER BY id', [itemId]);
   // Saved but unpublished changes are shown in the form. A quantity saved earlier is ignored if the real
@@ -81,14 +93,14 @@ admin.get('/api/admin/items/:id', staff, async (req, res) => {
   res.json(item);
 });
 admin.post('/api/admin/items', staff, async (req, res) => {
-  const i = itemInput(req.body);
+  const i = { ...itemInput(req.body), ...await priceInput(req.body) };
   await ensureCategory(i.categoryId);
   const held = req.user.view_only && i.status === 'published';
   if (req.user.view_only) i.status = 'draft';
   const row = await one(
-    `INSERT INTO items (category_id, title, description, keywords, price_kes, stock, status, created_by, sold_out_at, action_label, action_url)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8, CASE WHEN $6::int = 0 THEN now() END, $9, $10) RETURNING id, version`,
-    [i.categoryId, i.title, i.description, i.keywords, i.price, i.stock, i.status, req.user.id, i.actionLabel, i.actionUrl]);
+    `INSERT INTO items (category_id, title, description, keywords, price_kes, stock, status, created_by, sold_out_at, action_label, action_url, price_currency, price_amount)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8, CASE WHEN $6::int = 0 THEN now() END, $9, $10, $11, $12) RETURNING id, version`,
+    [i.categoryId, i.title, i.description, i.keywords, i.price, i.stock, i.status, req.user.id, i.actionLabel, i.actionUrl, i.currency, i.amount]);
   // Remember that they wanted it published, so the next person who may publish sees that.
   if (held) await query('UPDATE items SET pending = $2 WHERE id = $1', [row.id, { ...i, status: 'published', stockWas: i.stock, by: req.user.name }]);
   await audit(req, 'item.created', row.id);
@@ -96,7 +108,7 @@ admin.post('/api/admin/items', staff, async (req, res) => {
 });
 admin.put('/api/admin/items/:id', staff, async (req, res) => {
   const itemId = v.id(req.params.id);
-  const i = itemInput(req.body);
+  const i = { ...itemInput(req.body), ...await priceInput(req.body) };
   const version = v.int(req.body.version, 'version', 1, 1e9);
   await ensureCategory(i.categoryId);
   if (req.user.view_only) {
@@ -118,9 +130,9 @@ admin.put('/api/admin/items/:id', staff, async (req, res) => {
     `UPDATE items SET category_id=$3, title=$4, description=$5, keywords=$6, price_kes=$7, stock=$8,
             status = CASE WHEN $8::int = 0 AND sold_out_at IS NULL THEN 'draft' ELSE $9 END,
             sold_out_at = CASE WHEN $8::int > 0 THEN NULL ELSE sold_out_at END, version = version + 1,
-            action_label=$10, action_url=$11, pending = NULL
+            action_label=$10, action_url=$11, price_currency=$13, price_amount=$14, pending = NULL
       WHERE id=$1 AND version=$2 AND reserved <= $8 AND (NOT $12 OR status = 'draft') RETURNING version`,
-    [itemId, version, i.categoryId, i.title, i.description, i.keywords, i.price, i.stock, i.status, i.actionLabel, i.actionUrl, req.user.view_only]);
+    [itemId, version, i.categoryId, i.title, i.description, i.keywords, i.price, i.stock, i.status, i.actionLabel, i.actionUrl, req.user.view_only, i.currency, i.amount]);
   if (!row) throw changed();
   await audit(req, 'item.updated', itemId);
   res.json(row);
@@ -185,11 +197,13 @@ admin.get('/api/admin/orders', staff, async (req, res) => {
   const before = req.query.before ? v.id(req.query.before) : Number.MAX_SAFE_INTEGER;
   // open=1 lists everything still needing action, however old.
   const filter = req.query.open ? `(o.status IN ('review','refund_due') OR (o.status = 'paid' AND o.fulfilled_at IS NULL))` : 'true';
-  res.json(await many(
+  const rows = await many(
     `SELECT o.id, o.ref, o.status, o.amount_kes AS amount, o.phone, o.delivery, o.receipt, o.note, o.created_at AS "createdAt",
             o.fulfilled_at AS "fulfilledAt", i.title, u.name AS customer, u.id AS "clientId"
        FROM orders o JOIN items i ON i.id = o.item_id JOIN users u ON u.id = o.user_id
-      WHERE o.id < $1 AND ${filter} ORDER BY o.id DESC LIMIT ${req.query.open ? 500 : 50}`, [before]));
+      WHERE o.id < $1 AND ${filter} ORDER BY o.id DESC LIMIT ${req.query.open ? 500 : 50}`, [before]);
+  // View only admins see what was sold, never who bought it. The details are removed here, on the server.
+  res.json(req.user.view_only ? rows.map(({ phone, delivery, receipt, note, customer, clientId, ...rest }) => rest) : rows);
 });
 // Note what is missing: there is no "mark as paid" button. A sale happens only through the app.
 admin.post('/api/admin/orders/:id/:action', staff, limit('order-action', 60, 600), async (req, res) => {
@@ -211,17 +225,21 @@ admin.post('/api/admin/orders/:id/:action', staff, limit('order-action', 60, 600
 });
 
 // ---------- chat ----------
-admin.get('/api/admin/threads', staff, async (req, res) => {
+// Chats are personal, so view only admins cannot open them at all.
+const customerPrivacy = (req, res, next) => {
+  if (req.user.view_only) throw new v.HttpError(403, 'Customer chats are private. They are hidden in view only mode.');
+  next();
+};
+admin.get('/api/admin/threads', staff, customerPrivacy, async (req, res) => {
   res.json(await many(
     `SELECT t.client_id AS "clientId", u.name, m.body AS last, m.created_at AS at, (t.last_id > t.staff_read_id AND NOT m.from_staff) AS unread
        FROM threads t JOIN users u ON u.id = t.client_id JOIN messages m ON m.id = t.last_id
       ORDER BY t.last_id DESC LIMIT 100`));
 });
-admin.get('/api/admin/threads/:id', staff, async (req, res) => {
+admin.get('/api/admin/threads/:id', staff, customerPrivacy, async (req, res) => {
   const clientId = v.id(req.params.id);
   const messages = await threadMessages(clientId, afterParam(req.query.after));
-  // Looking in view only mode leaves the message marked "new" for the admins who can answer it.
-  if (messages.length && !req.user.view_only) await query('UPDATE threads SET staff_read_id = greatest(staff_read_id, $2) WHERE client_id = $1', [clientId, messages.at(-1).id]);
+  if (messages.length) await query('UPDATE threads SET staff_read_id = greatest(staff_read_id, $2) WHERE client_id = $1', [clientId, messages.at(-1).id]);
   res.json(messages);
 });
 admin.post('/api/admin/threads/:id', staff, limit('staff-chat', 60, 60), async (req, res) => {

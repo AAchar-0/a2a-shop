@@ -1,5 +1,5 @@
 // The customer side. The part of the address after "#" chooses the page.
-import { h, api, session, money, when, form, field, act, avatar, footer, chatBox } from './lib.js';
+import { h, api, session, money, when, form, field, act, avatar, footer, chatBox, codeField, foreign, SIGNS, ratesCredit } from './lib.js';
 
 const view = document.getElementById('view');
 const nav = document.getElementById('nav');
@@ -17,6 +17,7 @@ async function refreshMe() {
   const me = await api('/api/me');
   session.user = me.user;
   session.csrf = me.csrf || '';
+  document.querySelector('header .home').hidden = !me.user; // the home icon is for signed-in people
   live?.close();
   live = null;
   if (me.user) {
@@ -80,8 +81,28 @@ function linkButton(action) {
   return h('p', {}, h('a', { class: 'button second', href: action.url, target: web && '_blank', rel: web && 'noopener noreferrer' }, action.label));
 }
 
+// The price, with $ and £ buttons that convert it at today's rate. Pressing the lit button goes back to KES.
+function priceBlock(data, rates) {
+  const shown = h('span', { class: 'price', 'aria-live': 'polite' });
+  const note = h('p', { class: 'muted' });
+  let current = 'KES';
+  // If the admin set the price in this currency, show exactly what they typed.
+  const inCurrency = (c) => (data.currency === c ? data.amount : data.price / rates.kes[c]);
+  const buttons = ['USD', 'GBP'].filter((c) => rates?.kes[c]).map((c) => h('button', { type: 'button', class: 'currency', 'data-currency': c,
+    'aria-label': c === 'USD' ? 'Show price in US dollars' : 'Show price in British pounds',
+    onclick: () => { current = current === c ? 'KES' : c; draw(); } }, SIGNS[c]));
+  function draw() {
+    shown.textContent = current === 'KES' ? money(data.price) : foreign(inCurrency(current), current);
+    buttons.forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.currency === current)));
+    note.replaceChildren(...(current === 'KES' ? [] : [`You pay ${money(data.price)} with M-Pesa. `, ratesCredit()]));
+  }
+  draw();
+  return h('div', {}, h('div', { class: 'row' }, shown, buttons), note);
+}
+
 async function item(id) {
   const data = await api(`/api/items/${id}`);
+  const rates = await api('/api/rates').catch(() => null);
   const main = h('img', { alt: data.title });
   const caption = h('p', { class: 'muted pre' });
   const thumbs = h('div', { class: data.soldOut ? 'thumbs soldout' : 'thumbs' });
@@ -107,13 +128,13 @@ async function item(id) {
       form([field('M-Pesa phone number', 'phone', { type: 'tel', required: true, placeholder: '0712 345 678', autocomplete: 'tel' }),
         field('Delivery details', 'delivery', { tag: 'textarea', required: true, maxlength: '300', placeholder: 'Town, street or pickup point' })],
       `Pay ${money(data.price)}`, async (f) => {
-        const order = await api('/api/orders', { method: 'POST', body: { itemId: data.id, ...f } });
+        const order = await api('/api/orders', { method: 'POST', body: { itemId: data.id, expected: data.price, ...f } });
         go(`#/order/${order.ref}`);
       })];
   }
   show(h('div', { class: 'two' },
-    h('div', {}, h('div', { class: `photo big ${data.soldOut ? 'sold' : ''}` }, data.images.length && main), thumbs, caption),
-    h('div', {}, h('p', { class: 'muted' }, data.category), h('h1', {}, data.title), h('p', { class: 'price' }, money(data.price)),
+    h('div', {}, h('div', { class: `photo big ${data.soldOut ? 'sold' : ''}` }, data.images.length > 0 && main), thumbs, caption),
+    h('div', {}, h('p', { class: 'muted' }, data.category), h('h1', {}, data.title), priceBlock(data, rates),
       h('p', { class: 'pre' }, data.description), linkButton(data.action), h('div', { class: 'panel' }, action),
       session.user && !data.soldOut && h('p', {}, act('Ask about this item', () => { aboutItem = data; go('#/chat'); })))));
   pick(0);
@@ -217,7 +238,7 @@ function forgot() {
 }
 function enterCode(email, message) {
   authPage('Enter your code', h('p', {}, message), form([
-    field('6-digit code', 'code', { required: true, inputmode: 'numeric', autocomplete: 'one-time-code', maxlength: '7' }),
+    codeField('6-digit code', 6),
     field('New password', 'password', { type: 'password', required: true, minlength: '10', autocomplete: 'new-password' }),
   ], 'Change password', async (f) => {
     await api('/api/auth/reset', { method: 'POST', body: { email, ...f } });
