@@ -189,10 +189,21 @@ accounts.get('/api/admin/me', async (req, res) => {
   res.json(u ? { user: publicUser(u), csrf: u.csrf, setupRequired: u.mfa_pending } : { user: null });
 });
 
+// A key that is not switched on yet is stored (encrypted) with the time it was made, and dropped after 30 minutes.
+const KEY_MINUTES = 30;
+function pendingKey(stored) {
+  if (!stored) return null;
+  const [secret, made] = decrypt(stored).split(':');
+  return Date.now() - Number(made) < KEY_MINUTES * 60_000 ? { secret } : null;
+}
+
 accounts.post('/api/admin/auth/mfa/setup', staffSetup, async (req, res) => {
   if (!req.user.mfa_pending) throw new v.HttpError(409, 'Two-step sign-in is already on');
-  const secret = newTotpSecret();
-  await query('UPDATE users SET totp_secret = $2 WHERE id = $1 AND NOT totp_enabled', [req.user.id, encrypt(secret)]);
+  // Show the SAME key again for a while. A new key on every reload (a phone often reloads the page after you
+  // switch to the authenticator app and back) would silently break the entry the person had just added.
+  const saved = pendingKey((await one('SELECT totp_secret FROM users WHERE id = $1', [req.user.id])).totp_secret);
+  const secret = saved?.secret || newTotpSecret();
+  if (!saved) await query('UPDATE users SET totp_secret = $2 WHERE id = $1 AND NOT totp_enabled', [req.user.id, encrypt(`${secret}:${Date.now()}`)]);
   // A different name for the copy on your own computer, so the two entries in the app cannot be mixed up.
   const app = encodeURIComponent(config.production ? 'A2A Shop' : 'A2A Shop (this computer)');
   const url = `otpauth://totp/${app}:${encodeURIComponent(req.user.email)}?secret=${secret}&issuer=${app}`;
@@ -201,11 +212,13 @@ accounts.post('/api/admin/auth/mfa/setup', staffSetup, async (req, res) => {
 
 accounts.post('/api/admin/auth/mfa/enable', staffSetup, limit('mfa', 10, 900), async (req, res) => {
   const user = await one('SELECT totp_secret, totp_enabled FROM users WHERE id = $1', [req.user.id]);
-  const step = !user.totp_enabled && user.totp_secret && matchTotp(decrypt(user.totp_secret), String(req.body.code || '').replace(/\s/g, ''));
-  if (!step) throw new v.HttpError(400, 'That code is not correct. Check the time on your phone.');
+  const pending = !user.totp_enabled && pendingKey(user.totp_secret);
+  if (!user.totp_enabled && !pending) throw new v.HttpError(400, 'This key has expired. Reload the page and add the new key to your app.');
+  const step = pending && matchTotp(pending.secret, String(req.body.code || '').replace(/\s/g, ''));
+  if (!step) throw new v.HttpError(400, 'That code does not match this key. In your app, delete any older A2A Shop entries, add the key shown here again, and use its code.');
   const codes = newRecoveryCodes();
   await tx(async (db) => {
-    await db.query('UPDATE users SET totp_enabled = true, totp_last_step = $2 WHERE id = $1', [req.user.id, step]);
+    await db.query('UPDATE users SET totp_enabled = true, totp_last_step = $2, totp_secret = $3 WHERE id = $1', [req.user.id, step, encrypt(pending.secret)]);
     await db.query('INSERT INTO recovery_codes SELECT $1, unnest($2::text[])', [req.user.id, codes.map(sha256)]);
     await db.query('DELETE FROM sessions WHERE user_id = $1', [req.user.id]);
   });

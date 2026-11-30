@@ -24,6 +24,7 @@ async function enrol(b, email) {
   assert.equal(login.data.setupRequired, true);
   assert.equal((await b.get('/api/admin/items')).status, 403, 'nothing works before two-step sign-in is set up');
   const { data } = await b.post('/api/admin/auth/mfa/setup');
+  assert.equal((await b.post('/api/admin/auth/mfa/setup')).data.secret, data.secret, 'reloading the page keeps the same key');
   const on = await b.post('/api/admin/auth/mfa/enable', { code: code(data.secret, -1) });
   assert.equal(on.data.recoveryCodes.length, 8);
   return { secret: data.secret, recovery: on.data.recoveryCodes };
