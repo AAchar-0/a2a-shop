@@ -13,6 +13,22 @@ export function h(tag, props = {}, ...children) {
   return el;
 }
 
+// Small line icons, built as real SVG elements (never from text), so the strict page policy allows them.
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const EYE = ['M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z', 'M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z'];
+const ICONS = { eye: EYE, 'eye-off': [...EYE, 'M4 4l16 16'] };
+export function icon(name) {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  const attrs = { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': '2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true', focusable: 'false' };
+  for (const [k, v] of Object.entries(attrs)) svg.setAttribute(k, v);
+  for (const d of ICONS[name]) {
+    const path = document.createElementNS(SVG_NS, 'path');
+    path.setAttribute('d', d);
+    svg.append(path);
+  }
+  return svg;
+}
+
 export const session = { csrf: '', user: null };
 
 export async function api(path, { method = 'GET', body, file } = {}) {
@@ -43,7 +59,23 @@ export function form(fields, submitLabel, onSubmit) {
       button.disabled = false;
     },
   }, fields, h('div', { class: 'row actions' }, button), error);
+  // After a reset (for example once a password was changed), any password that was shown goes back to hidden.
+  el.addEventListener('reset', () => el.querySelectorAll('.pw-toggle[aria-pressed="true"]').forEach((b) => b.click()));
   return el;
+}
+// A password box with an eye button that shows or hides what has been typed.
+function withEye(control) {
+  const toggle = h('button', { type: 'button', class: 'pw-toggle', 'aria-label': 'Show password', 'aria-pressed': 'false', title: 'Show password' }, icon('eye'));
+  toggle.addEventListener('click', () => {
+    const reveal = control.type === 'password';
+    control.type = reveal ? 'text' : 'password';
+    const text = reveal ? 'Hide password' : 'Show password';
+    toggle.setAttribute('aria-pressed', String(reveal));
+    toggle.setAttribute('aria-label', text);
+    toggle.title = text;
+    toggle.replaceChildren(icon(reveal ? 'eye-off' : 'eye'));
+  });
+  return h('div', { class: 'pw' }, control, toggle);
 }
 let ids = 0;
 export function field(label, name, attrs = {}) {
@@ -51,7 +83,7 @@ export function field(label, name, attrs = {}) {
   const { tag = 'input', value, options, hint, ...rest } = attrs;
   const control = h(tag, { id, name, ...rest }, options?.map(([v, text]) => h('option', { value: String(v) }, text)));
   if (value !== undefined && value !== null) control.value = value;
-  return [h('label', { for: id }, label), control, hint && h('div', { class: 'hint' }, hint)];
+  return [h('label', { for: id }, label), rest.type === 'password' ? withEye(control) : control, hint && h('div', { class: 'hint' }, hint)];
 }
 export const act = (label, fn, cls = 'ghost') => h('button', {
   type: 'button', class: cls,
@@ -65,7 +97,7 @@ export const act = (label, fn, cls = 'ghost') => h('button', {
 
 export function footer(config) {
   document.querySelector('footer').replaceChildren(
-    `© ${new Date().getFullYear()} Anade A'Acharo. Created by Anade A'Acharo · `,
+    `© ${new Date().getFullYear()} Anade A'Acharo · `,
     h('a', { href: config.portfolioUrl, rel: 'noopener' }, 'Portfolio'), ' · ',
     h('a', { href: config.sourceUrl, rel: 'noopener' }, 'Source code'), ' · ',
     h('a', { href: '/privacy.html' }, 'Privacy'));

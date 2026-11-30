@@ -5,6 +5,21 @@ import { createApp } from './app.js';
 import { startListener, stopListener } from './events.js';
 import { startJobs } from './jobs.js';
 
+// Warnings for live settings that work but are easy to get wrong. They print once, when the server starts.
+function checkLiveSettings() {
+  if (!config.production) return;
+  if (config.trustProxyHops === 0) {
+    console.warn('WARNING: TRUST_PROXY_HOPS is 0. Behind a host such as Render every visitor can look like one person, so the limits would block everyone together. Set it to 1.');
+  }
+  try {
+    const db = new URL(config.databaseUrl);
+    const local = ['localhost', '127.0.0.1', '::1', '[::1]', 'db'].includes(db.hostname);
+    const mode = db.searchParams.get('sslmode');
+    if (!local && (!mode || mode === 'disable')) console.warn('WARNING: DATABASE_URL has no sslmode=require, so the connection to a remote database may not be encrypted.');
+  } catch { /* the connection itself will report a bad address */ }
+}
+checkLiveSettings();
+
 // WEB_CONCURRENCY > 1 runs one copy of the server per processor core.
 if (cluster.isPrimary && config.workers > 1) {
   await migrate();

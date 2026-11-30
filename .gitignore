@@ -5,4 +5,14 @@
 node_modules/
 logs/
 *.log
+
+# Other files that should never be pushed
+.DS_Store
+Thumbs.db
+*.pem
+*.key
+*.p12
+coverage/
+
+# Private notes, kept on this computer only
 docs/

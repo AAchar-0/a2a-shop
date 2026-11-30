@@ -248,15 +248,22 @@ test('chat stays private, arrives live, and profile pictures follow the rules', 
   assert.equal((await dan.get(`/media/avatar/${annId}`)).status, 302);
 });
 
-test('password reset signs out everywhere and the link works once', async () => {
+test('password code: unknown emails are told so; the code is emailed, works once and signs out everywhere', async () => {
   const { outbox } = await import('../src/mailer.js');
-  await browser(app.base).post('/api/auth/forgot', { email: 'ann@example.com' });
-  await new Promise((r) => setTimeout(r, 200));
-  const token = outbox.at(-1).text.match(/#\/reset\/(\S+)/)[1];
   const anon = browser(app.base);
-  assert.equal((await anon.post('/api/auth/reset', { token, password: 'a brand new secret phrase' })).status, 204);
+  const unknown = await anon.post('/api/auth/forgot', { email: 'nobody@example.com' });
+  assert.equal(unknown.status, 404);
+  assert.match(unknown.data.error, /no account/i);
+  const asked = await anon.post('/api/auth/forgot', { email: 'ann@example.com' });
+  assert.equal(asked.data.message, 'Check ann@example.com for your 6-digit code.');
+  const code = outbox.at(-1).text.match(/\b\d{6}\b/)[0];
+  const wrong = code === '000000' ? '000001' : '000000';
+  const reset = (c, email = 'ann@example.com') => anon.post('/api/auth/reset', { email, code: c, password: 'a brand new secret phrase' });
+  assert.equal((await reset(wrong)).status, 400);
+  assert.equal((await reset(code, 'ben@example.com')).status, 400, 'a code only works for its own account');
+  assert.equal((await reset(code)).status, 204);
   assert.equal((await ann.get('/api/orders')).status, 401);
-  assert.equal((await anon.post('/api/auth/reset', { token, password: 'a brand new secret phrase' })).status, 400);
+  assert.equal((await reset(code)).status, 400, 'once only');
 });
 
 test('log lines are in the log analyzer format and hide the callback secret', async () => {
@@ -291,6 +298,119 @@ test('strangers guessing cannot lock out a device that has signed in before', as
   await app.db.query(`INSERT INTO rate_limits VALUES ('login-acct:ivy@example.com', 1000, now() + interval '10 minutes') ON CONFLICT (key) DO UPDATE SET hits = 1000`);
   assert.equal((await browser(app.base).post('/api/auth/login', { email: 'ivy@example.com', password: PASS })).status, 429);
   assert.equal((await ivy.post('/api/auth/login', { email: 'ivy@example.com', password: PASS })).status, 200);
+});
+
+test('items: an admin-set button shows to customers only when there is a link, and only safe links are accepted', async () => {
+  const plain = await newItem();
+  assert.equal((await ann.get(`/api/items/${plain}`)).data.action, null);
+  const site = await newItem({ actionLabel: 'View live website', actionUrl: 'https://example.com/demo' });
+  assert.deepEqual((await ann.get(`/api/items/${site}`)).data.action, { label: 'View live website', url: 'https://example.com/demo' });
+  const draft = await newItem({ status: 'draft', actionLabel: 'Open', actionUrl: 'https://example.com' });
+  assert.equal((await ann.get(`/api/items/${draft}`)).status, 404, 'a hidden item shows nothing, button included');
+
+  const base = { categoryId: 1, title: 'Web shop template', description: 'A ready made shop website', price: 100, stock: 1, status: 'published' };
+  for (const actionUrl of ['javascript:alert(1)', 'data:text/html,hi', 'https://user:pw@example.com', 'ftp://example.com', 'not a link']) {
+    assert.equal((await admin.post('/api/admin/items', { ...base, actionLabel: 'Open', actionUrl })).status, 400, actionUrl);
+  }
+  assert.equal((await admin.post('/api/admin/items', { ...base, actionUrl: 'https://example.com' })).status, 400, 'a link needs button text');
+  const wordsOnly = await admin.post('/api/admin/items', { ...base, actionLabel: 'Open' });
+  assert.equal(wordsOnly.status, 201);
+  assert.equal((await ann.get(`/api/items/${wordsOnly.data.id}`)).data.action, null, 'button text without a link shows nothing');
+
+  // Editing: the button can be changed and removed again.
+  const detail = (await admin.get(`/api/admin/items/${site}`)).data;
+  assert.equal(detail.actionLabel, 'View live website');
+  const edit = { categoryId: 1, title: detail.title, description: detail.description, keywords: detail.keywords, price: detail.price, stock: detail.stock, status: 'published', version: detail.version };
+  assert.equal((await admin.put(`/api/admin/items/${site}`, { ...edit, actionLabel: 'Download the app', actionUrl: 'https://example.com/app' })).status, 200);
+  assert.equal((await ann.get(`/api/items/${site}`)).data.action.label, 'Download the app');
+  assert.equal((await admin.put(`/api/admin/items/${site}`, { ...edit, version: detail.version + 1, actionLabel: '', actionUrl: '' })).status, 200);
+  assert.equal((await ann.get(`/api/items/${site}`)).data.action, null);
+});
+
+test('one email address cannot be flooded; only the newest code works; code guessing is locked', async () => {
+  const { outbox } = await import('../src/mailer.js');
+  const anon = browser(app.base);
+  for (let i = 0; i < 7; i++) {
+    assert.equal((await anon.post('/api/auth/register', { email: 'victim@example.com', name: 'Someone', password: PASS })).status, 202);
+  }
+  assert.equal(outbox.filter((m) => m.to === 'victim@example.com').length, 5, 'only five emails per hour reach one address');
+  assert.equal((await anon.post('/api/auth/forgot', { email: 'victim@example.com' })).status, 429, 'and the page does not claim one was sent');
+
+  await app.db.query('DELETE FROM rate_limits');
+  const codeFor = async () => { await anon.post('/api/auth/forgot', { email: 'victim@example.com' }); return outbox.at(-1).text.match(/\b\d{6}\b/)[0]; };
+  const first = await codeFor();
+  let second = await codeFor();
+  while (second === first) second = await codeFor();
+  const reset = (c) => anon.post('/api/auth/reset', { email: 'victim@example.com', code: c, password: 'another long secret phrase' });
+  assert.equal((await reset(first)).status, 400, 'an older code is dead');
+  const wrong = second === '000000' ? '000001' : '000000';
+  for (let i = 0; i < 4; i++) assert.equal((await reset(wrong)).status, 400);
+  assert.equal((await reset(second)).status, 429, 'after five tries even the right code must wait');
+});
+
+test('view only admins can look but not change the live shop; their saved changes can be published later', async () => {
+  await app.db.query('DELETE FROM rate_limits');
+  const anon = browser(app.base);
+  await anon.post('/api/admin/auth/request', { email: 'vic@example.com', name: 'Vic', password: PASS });
+  const { id } = await one(`SELECT id FROM users WHERE email = 'vic@example.com'`);
+  assert.equal((await owner.post(`/api/admin/staff/${id}/approve-view`)).status, 409, 'unconfirmed');
+  await confirm('vic@example.com');
+  assert.equal((await owner.post(`/api/admin/staff/${id}/approve-view`)).status, 204);
+  const vic = browser(app.base);
+  await enrol(vic, 'vic@example.com');
+  assert.equal((await vic.get('/api/admin/me')).data.user.viewOnly, true);
+
+  const body = { categoryId: 1, title: 'Canvas bag', description: 'A strong canvas bag for daily use', keywords: '', price: 900, stock: 2, status: 'published' };
+  const live = await newItem();
+  assert.equal((await owner.put(`/api/admin/items/${live}`, { ...body, version: 1 })).status, 200);
+  assert.equal((await owner.req('POST', `/api/admin/items/${live}/images`, { file: picture })).status, 201);
+  const photo = (await owner.get(`/api/admin/items/${live}`)).data.images[0].id;
+
+  // Reading works.
+  for (const path of ['/api/admin/items', `/api/admin/items/${live}`, '/api/admin/orders', '/api/admin/threads']) {
+    assert.equal((await vic.get(path)).status, 200, path);
+  }
+  assert.equal((await vic.get('/api/admin/staff')).status, 403);
+  // Everything that changes the shop is refused.
+  const annId = (await one(`SELECT id FROM users WHERE email = 'ann@example.com'`)).id;
+  const refused = [
+    await vic.post('/api/admin/categories', { name: 'Nope' }), await vic.del('/api/admin/categories/1'), await vic.del(`/api/admin/items/${live}`),
+    await vic.del(`/api/admin/items/${live}/pending`), await vic.post(`/api/admin/threads/${annId}`, { body: 'hi' }),
+    await vic.post('/api/admin/orders/1/fulfil'), await vic.post(`/api/admin/staff/${id}/publishing`),
+    await vic.req('POST', `/api/admin/items/${live}/images`, { file: picture }), await vic.del(`/api/admin/images/${photo}`),
+    await vic.req('PATCH', `/api/admin/images/${photo}`, { body: { description: 'changed' } }),
+  ];
+  assert.deepEqual(refused.map((r) => r.status), refused.map(() => 403));
+
+  // A change to a live item is set aside: customers see no difference.
+  const customer = browser(app.base);
+  const edit = await vic.put(`/api/admin/items/${live}`, { ...body, price: 5, version: (await vic.get(`/api/admin/items/${live}`)).data.version });
+  assert.match(edit.data.held, /cannot publish/);
+  assert.equal((await customer.get(`/api/items/${live}`)).data.price, 900);
+  assert.ok(!JSON.stringify((await customer.get(`/api/items/${live}`)).data).includes('pending'));
+  assert.equal((await owner.get(`/api/admin/items/${live}`)).data.pending.price, 5);
+
+  // A new item is kept as a draft, and they can add photos to it.
+  const made = await vic.post('/api/admin/items', body);
+  assert.match(made.data.held, /cannot publish/);
+  assert.equal((await customer.get(`/api/items/${made.data.id}`)).status, 404);
+  assert.equal((await vic.req('POST', `/api/admin/items/${made.data.id}/images`, { file: picture })).status, 201);
+  assert.match((await vic.put(`/api/admin/items/${made.data.id}`, { ...body, version: made.data.version })).data.held, /cannot publish/);
+  assert.equal((await customer.get(`/api/items/${made.data.id}`)).status, 404);
+
+  // Given publishing mode, the same person can publish what they saved.
+  assert.equal((await owner.post(`/api/admin/staff/${id}/publishing`)).status, 204);
+  const saved = (await vic.get(`/api/admin/items/${made.data.id}`)).data;
+  assert.equal(saved.pending.status, 'published');
+  assert.equal((await vic.put(`/api/admin/items/${made.data.id}`, { ...body, version: saved.version })).status, 200);
+  assert.equal((await customer.get(`/api/items/${made.data.id}`)).status, 200);
+  assert.equal((await vic.get(`/api/admin/items/${made.data.id}`)).data.pending, null);
+
+  // And can be moved back, taking effect at once.
+  assert.equal((await owner.post(`/api/admin/staff/${id}/view-only`)).status, 204);
+  assert.equal((await vic.del(`/api/admin/items/${made.data.id}`)).status, 403);
+  const ownerId = (await one(`SELECT id FROM users WHERE email = 'boss@example.com'`)).id;
+  assert.equal((await owner.post(`/api/admin/staff/${ownerId}/view-only`)).status, 409, 'the main admin cannot be limited');
 });
 
 test('live streams: sign-out signals do not crash the server, and do not keep an idle admin signed in', async () => {

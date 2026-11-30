@@ -1,11 +1,12 @@
 // Sign-up, sign-in, two-step sign-in, password reset and profile.
 import express, { Router } from 'express';
+import { randomInt } from 'node:crypto';
 import QRCode from 'qrcode';
 import { config } from '../config.js';
 import { query, one, tx } from '../db.js';
 import { client, staff, staffSetup, startSession, endSession, findSession, publicUser, audit } from '../auth.js';
 import { hashPassword, verifyPassword, randomToken, sha256, hmac, encrypt, decrypt, newTotpSecret, matchTotp, newRecoveryCodes } from '../security/crypto.js';
-import { hit, clearHits, limit } from '../security/http.js';
+import { hit, clearHits, limit, mailBudget } from '../security/http.js';
 import * as v from '../security/validate.js';
 import { avatarImage } from '../images.js';
 import { sendMail } from '../mailer.js';
@@ -40,12 +41,13 @@ accounts.post('/api/auth/register', limit('register', 30, 3600), async (req, res
   const email = v.email(req.body.email);
   const name = v.str(req.body.name, 'Name', { min: 2, max: 60 });
   const hash = await hashPassword(v.newPassword(req.body.password, 10));
+  const mayEmail = await mailBudget(email);
   const user = await one(
     `INSERT INTO users (kind, role, email, name, password_hash) VALUES ('client','client',$1,$2,$3)
      ON CONFLICT DO NOTHING RETURNING id`, [email, name, hash]);
   // Same answer either way, so nobody can find out which emails have accounts.
-  if (user) await sendMail(email, 'Confirm your A2A Shop email', `Welcome, ${name}.\nConfirm your email: ${await emailLink(user, 'verify', 24 * 60)}`);
-  else await sendMail(email, 'A2A Shop sign-up', `You already have an account. Reset your password here if you forgot it: ${config.publicUrl}/#/forgot`);
+  if (user) { if (mayEmail) await sendMail(email, 'Confirm your A2A Shop email', `Welcome, ${name}.\nConfirm your email: ${await emailLink(user, 'verify', 24 * 60)}`); }
+  else if (mayEmail) await sendMail(email, 'A2A Shop sign-up', `You already have an account. Reset your password here if you forgot it: ${config.publicUrl}/#/forgot`);
   res.status(202).json({ message: 'Check your email, then sign in.' });
 });
 
@@ -70,7 +72,7 @@ accounts.get('/api/me', async (req, res) => {
 });
 
 accounts.post('/api/auth/resend', client, limit('resend', 3, 3600), async (req, res) => {
-  if (!req.user.email_verified_at) await sendMail(req.user.email, 'Confirm your A2A Shop email', `Confirm your email: ${await emailLink(req.user, 'verify', 24 * 60)}`);
+  if (!req.user.email_verified_at && await mailBudget(req.user.email)) await sendMail(req.user.email, 'Confirm your A2A Shop email', `Confirm your email: ${await emailLink(req.user, 'verify', 24 * 60)}`);
   res.sendStatus(204);
 });
 
@@ -81,22 +83,41 @@ accounts.post('/api/auth/verify', limit('verify', 20, 3600), async (req, res) =>
   res.sendStatus(204);
 });
 
+// Password reset with a 6-digit code. The shop was asked to say plainly when an email has no account. That lets
+// someone test whether an address is registered, so the number of tries per internet address is kept small.
+const NO_ACCOUNT = 'There is no account with that email. Please create an account.';
+const resetAccount = (email) => one(`SELECT id FROM users WHERE lower(email) = $1 AND kind = 'client' AND status = 'active'`, [email]);
+const codeHash = (userId, code) => hmac(`reset:${userId}:${code}`); // keyed, so a copied database cannot reveal codes
+
 accounts.post('/api/auth/forgot', limit('forgot', 5, 3600), async (req, res) => {
   const email = v.email(req.body.email);
-  const user = await one(`SELECT id FROM users WHERE lower(email) = $1 AND kind = 'client' AND status = 'active'`, [email]);
-  if (user) {
-    // Not awaited: the reply takes the same time whether or not the account exists.
-    emailLink(user, 'reset', 30).then((link) => sendMail(email, 'Reset your A2A Shop password', `Choose a new password (valid 30 minutes): ${link}`)).catch((e) => console.error(e.message));
-  }
-  res.status(202).json({ message: 'If that account exists, a reset link is on its way.' });
+  const user = await resetAccount(email);
+  if (!user) throw new v.HttpError(404, NO_ACCOUNT);
+  if (!(await mailBudget(email))) throw new v.HttpError(429, 'Too many emails were sent to this address. Please try again in an hour.');
+  const code = String(randomInt(1_000_000)).padStart(6, '0');
+  await tx(async (db) => {
+    await db.query(`DELETE FROM email_tokens WHERE user_id = $1 AND purpose = 'reset'`, [user.id]); // only the newest code works
+    await db.query(`INSERT INTO email_tokens VALUES ($1, $2, 'reset', now() + interval '15 minutes')`, [codeHash(user.id, code), user.id]);
+  });
+  const sent = await sendMail(email, 'Your A2A Shop password code', `Your code is ${code}\nIt works once, for 15 minutes. If you did not ask for it, you can ignore this message.`);
+  if (!sent) return res.status(502).json({ error: 'We could not send the email just now. Please try again later.' });
+  res.json({ message: `Check ${email} for your 6-digit code.` });
 });
 
 accounts.post('/api/auth/reset', limit('reset', 10, 3600), async (req, res) => {
+  const email = v.email(req.body.email);
   const password = v.newPassword(req.body.password, 10);
-  const userId = await useToken(req.body.token, 'reset');
-  if (!userId) throw new v.HttpError(400, 'This link has expired');
-  await query(`UPDATE users SET password_hash = $2, email_verified_at = coalesce(email_verified_at, now()) WHERE id = $1`, [userId, await hashPassword(password)]);
-  await query('DELETE FROM sessions WHERE user_id = $1', [userId]); // sign out everywhere
+  const user = await resetAccount(email);
+  if (!user) throw new v.HttpError(404, NO_ACCOUNT);
+  // A 6-digit code is short, so guesses are counted per account, wherever they come from.
+  await hit(`reset-code:${user.id}`, 5, 900);
+  await hit(`reset-code-day:${user.id}`, 20, 86400);
+  const used = await one(`DELETE FROM email_tokens WHERE token_hash = $1 AND user_id = $2 AND purpose = 'reset' AND expires_at > now() RETURNING user_id`,
+    [codeHash(user.id, String(req.body.code || '').replace(/\s/g, '')), user.id]);
+  if (!used) throw new v.HttpError(400, 'That code is not correct or has expired');
+  await query(`UPDATE users SET password_hash = $2, email_verified_at = coalesce(email_verified_at, now()) WHERE id = $1`, [user.id, await hashPassword(password)]);
+  await query('DELETE FROM sessions WHERE user_id = $1', [user.id]); // sign out everywhere
+  await clearHits(`reset-code:${user.id}`);
   res.sendStatus(204);
 });
 
@@ -105,6 +126,7 @@ accounts.post('/api/admin/auth/request', limit('staff-request', 5, 3600), async 
   const email = v.email(req.body.email);
   const name = v.str(req.body.name, 'Name', { min: 2, max: 60 });
   const hash = await hashPassword(v.newPassword(req.body.password, 12));
+  const mayEmail = await mailBudget(email);
   // A newer request replaces an unconfirmed one, so nobody can "reserve" another person's email.
   const row = await one(
     `INSERT INTO users (kind, role, status, email, name, password_hash) VALUES ('staff','admin','pending',$1,$2,$3)
@@ -115,7 +137,7 @@ accounts.post('/api/admin/auth/request', limit('staff-request', 5, 3600), async 
     await query('DELETE FROM email_tokens WHERE user_id = $1', [row.id]);
     const token = randomToken();
     await query(`INSERT INTO email_tokens VALUES ($1, $2, 'verify', now() + interval '24 hours')`, [sha256(token), row.id]);
-    await sendMail(email, 'Confirm your A2A Shop admin request', `Only if YOU asked to be an admin, confirm here with the password you chose: ${config.publicUrl}/admin.html#/confirm/${token}`);
+    if (mayEmail) await sendMail(email, 'Confirm your A2A Shop admin request', `Only if YOU asked to be an admin, confirm here with the password you chose: ${config.publicUrl}/admin.html#/confirm/${token}`);
     await audit(req, 'admin.requested', row.id, row.id);
   }
   res.status(202).json({ message: 'Check your email to confirm. Then the main admin must approve you.' });

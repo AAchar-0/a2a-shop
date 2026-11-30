@@ -72,6 +72,28 @@ CREATE TABLE IF NOT EXISTS items (
                 setweight(to_tsvector('english', description), 'C')) STORED,
   CHECK (reserved <= stock)                  -- the database itself refuses overselling
 );
+-- Optional button an admin can add to an item (for example "View live website"). Added only when missing, so
+-- shops that already have data are upgraded on the next start, and later starts do not lock the table.
+-- The link must be a web, email or phone address.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                  WHERE table_schema = current_schema() AND table_name = 'items' AND column_name = 'action_url') THEN
+    ALTER TABLE items ADD COLUMN action_label text NOT NULL DEFAULT '' CHECK (char_length(action_label) <= 40);
+    ALTER TABLE items ADD COLUMN action_url text NOT NULL DEFAULT ''
+      CHECK (char_length(action_url) <= 500 AND (action_url = '' OR action_url ~* '^(https?://|mailto:|tel:)'));
+  END IF;
+END $$;
+-- View only mode: an admin who can look at everything but cannot publish or change the live shop.
+-- "pending" holds changes such an admin saved, until someone who may publish saves the item. Customers never see it.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                  WHERE table_schema = current_schema() AND table_name = 'users' AND column_name = 'view_only') THEN
+    ALTER TABLE users ADD COLUMN view_only boolean NOT NULL DEFAULT false;
+    ALTER TABLE items ADD COLUMN pending jsonb;
+  END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS items_search ON items USING gin (search);
 CREATE INDEX IF NOT EXISTS items_public ON items (id DESC) WHERE status = 'published';
 CREATE INDEX IF NOT EXISTS items_price  ON items (price_kes, id) WHERE status = 'published';

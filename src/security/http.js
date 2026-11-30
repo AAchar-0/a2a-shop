@@ -4,6 +4,7 @@ import { dirname } from 'node:path';
 import { config } from '../config.js';
 import { query, one } from '../db.js';
 import { HttpError } from './validate.js';
+import { sha256 } from './crypto.js';
 
 export function securityHeaders(req, res, next) {
   res.set({
@@ -46,6 +47,20 @@ export async function hit(key, max, seconds) {
 }
 export const clearHits = (key) => query('DELETE FROM rate_limits WHERE key = $1', [key]);
 
+// Stops one person's inbox being flooded with emails from this shop, even by an attacker using many addresses.
+// It is checked for every request, whether or not the account exists, and it never changes what the visitor
+// is told, so it cannot be used to find out which emails have accounts. When the budget is used up the email
+// is simply not sent. The address is stored only as a hash.
+export async function mailBudget(email, max = 5, seconds = 3600) {
+  try {
+    await hit(`mail:${sha256(email)}`, max, seconds);
+    return true;
+  } catch (e) {
+    if (e.status === 429) return false;
+    throw e;
+  }
+}
+
 export const limit = (name, max, seconds) => async (req, res, next) => {
   await hit(`${name}:${req.user?.id ?? req.ip}`, max, seconds);
   next();
@@ -63,7 +78,7 @@ export function floodGuard(max = 1500, windowMs = 60_000) {
   };
 }
 
-// Access log in the exact format your log analyzer reads:
+// Access log: the common web server format, plus the response time in milliseconds.
 // ip - - [28/Nov/2026:10:15:32 +0000] "GET /api/items HTTP/1.1" 200 1532 18
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const two = (n) => String(n).padStart(2, '0');

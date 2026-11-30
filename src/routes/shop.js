@@ -61,11 +61,15 @@ shop.get('/api/items', async (req, res) => {
 
 shop.get('/api/items/:id', async (req, res) => {
   const itemId = v.id(req.params.id);
-  const item = await one(
+  const row = await one(
     `SELECT i.id, i.title, i.description, i.price_kes AS price, (i.stock = 0) AS "soldOut",
-            (i.stock > 0 AND i.stock = i.reserved) AS "onHold", c.id AS "categoryId", c.name AS category
+            (i.stock > 0 AND i.stock = i.reserved) AS "onHold", c.id AS "categoryId", c.name AS category,
+            i.action_label AS "actionLabel", i.action_url AS "actionUrl"
        FROM items i JOIN categories c ON c.id = i.category_id WHERE i.id = $1 AND ${VISIBLE()}`, [itemId]);
-  if (!item) throw new v.HttpError(404, 'This item is no longer available');
+  if (!row) throw new v.HttpError(404, 'This item is no longer available');
+  // Customers get the button only when an admin has set a link for it.
+  const { actionLabel, actionUrl, ...item } = row;
+  item.action = actionUrl && actionLabel ? { label: actionLabel, url: actionUrl } : null;
   const images = await many('SELECT id, description FROM item_images WHERE item_id = $1 ORDER BY id', [itemId]);
   item.images = images.map((i) => ({ url: imageUrl(i.id, item.soldOut ? 'blur' : 'full'), description: i.description }));
   res.json(item);

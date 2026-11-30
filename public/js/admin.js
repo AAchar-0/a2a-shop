@@ -5,6 +5,8 @@ const view = document.getElementById('view');
 const nav = document.getElementById('nav');
 let live;
 let onLive = () => {};
+const banner = h('p', { class: 'safety mode', hidden: true }, 'View only mode: you can look at everything, but you cannot publish or change the live shop.');
+view.before(banner);
 const show = (...els) => view.replaceChildren(...els.filter(Boolean));
 const go = (hash) => { if (location.hash === hash) route(); else location.hash = hash; };
 
@@ -60,7 +62,7 @@ async function items() {
     list.append(...rows.map((i) => h('li', { class: 'row' },
       h('a', { class: 'grow', href: `#/item/${i.id}` }, i.title),
       h('span', {}, `${money(i.price)} · ${i.category} · qty ${i.stock}${i.reserved ? ` (${i.reserved} being paid)` : ''} · ${i.photos} photos`),
-      h('span', { class: `tag ${i.status}` }, i.status))));
+      h('span', { class: `tag ${i.status}` }, i.status), i.waiting && h('span', { class: 'tag' }, 'changes waiting'))));
     more.replaceChildren(rows.length === 50 ? act('Show more', () => load(rows.at(-1).id)) : '');
   }
   show(h('h1', {}, 'Items'), h('div', { class: 'row' }, h('input', { class: 'grow', type: 'search', placeholder: 'Search titles', 'aria-label': 'Search titles',
@@ -73,18 +75,28 @@ async function item(arg) {
   if (!categories.length) return go('#/categories');
   const isNew = arg === 'new';
   const data = isNew ? { stock: 1, status: 'draft', images: [], categoryId: categories[0].id } : await api(`/api/admin/items/${arg}`);
+  // Changes saved in view only mode fill the form, ready for someone who may publish.
+  const waiting = data.pending;
+  if (waiting) { const { by, ...fields } = waiting; Object.assign(data, fields); }
   const details = form([
     field('Category', 'categoryId', { tag: 'select', options: categories.map((c) => [c.id, c.name]), value: String(data.categoryId) }),
     field('Title', 'title', { required: true, minlength: '3', maxlength: '100', value: data.title }),
     field('Main description (required)', 'description', { tag: 'textarea', required: true, minlength: '10', maxlength: '4000', value: data.description }),
+    field('Button text (optional)', 'actionLabel', { maxlength: '40', value: data.actionLabel, placeholder: 'View live website', hint: 'The words on an extra button customers see on this item.' }),
+    field('Button link (optional)', 'actionUrl', { type: 'url', maxlength: '500', value: data.actionUrl, placeholder: 'https://', hint: 'Where the button takes them. It can be a website, an app, a download, an email (mailto:) or a phone number (tel:). Leave it empty and customers see no button.' }),
     field('Extra search words', 'keywords', { maxlength: '200', value: data.keywords, hint: 'For example: sneakers, size 42, leather' }),
     field('Price (KES)', 'price', { type: 'number', required: true, min: '1', max: '250000', value: data.price }),
     field('Quantity', 'stock', { type: 'number', required: true, min: '0', value: data.stock }),
     field('Visibility', 'status', { tag: 'select', options: [['draft', 'Draft (hidden)'], ['published', 'Published (customers see it)']], value: data.status === 'published' ? 'published' : 'draft' }),
   ], isNew ? 'Create item, then add photos' : 'Save changes', async (f) => {
     const body = { ...f, categoryId: Number(f.categoryId), price: Number(f.price), stock: Number(f.stock), version: data.version };
-    if (isNew) return go(`#/item/${(await api('/api/admin/items', { method: 'POST', body })).id}`);
-    await api(`/api/admin/items/${arg}`, { method: 'PUT', body });
+    if (isNew) {
+      const created = await api('/api/admin/items', { method: 'POST', body });
+      if (created.held) alert(created.held);
+      return go(`#/item/${created.id}`);
+    }
+    const r = await api(`/api/admin/items/${arg}`, { method: 'PUT', body });
+    if (r.held) alert(r.held);
     go(`#/item/${arg}`);
   });
 
@@ -107,7 +119,12 @@ async function item(arg) {
       h('div', { class: 'row actions' }, act('Save', async () => { await api(`/api/admin/images/${im.id}`, { method: 'PATCH', body: { description: text.value } }); }),
         act('Delete', async () => { await api(`/api/admin/images/${im.id}`, { method: 'DELETE' }); go(`#/item/${arg}`); }, 'danger'))));
   }));
-  show(h('h1', {}, isNew ? 'New item' : 'Edit item'), h('div', { class: 'two' },
+  const notice = waiting && h('div', { class: 'safety' },
+    `${waiting.by} saved changes that are not published yet. The form below shows them. `,
+    !session.user.viewOnly && ['Press Save changes to apply them, or ', act('Discard them', async () => {
+      await api(`/api/admin/items/${arg}/pending`, { method: 'DELETE' }); await route();
+    })]);
+  show(h('h1', {}, isNew ? 'New item' : 'Edit item'), notice, h('div', { class: 'two' },
     h('div', { class: 'panel' }, details, !isNew && h('p', {}, act('Remove item from shop', async () => {
       if (!confirm('Remove this item?')) return;
       await api(`/api/admin/items/${arg}`, { method: 'DELETE' }); go('#/items');
@@ -186,7 +203,9 @@ async function team() {
   }, cls);
   show(h('h1', {}, 'Admins'), h('p', { class: 'muted' }, 'Approve only people you know. Check the email with them first.'), h('ul', { class: 'list' }, rows.map((s) => h('li', { class: 'row' },
     avatar(s.id), h('span', { class: 'grow' }, `${s.name} · ${s.email}`), h('span', { class: `tag ${s.status}` }, `${s.role} · ${s.status}`),
-    s.role === 'admin' && [s.status === 'pending' && (s.confirmed ? run(s, 'approve', 'Approve', '') : h('span', { class: 'muted' }, 'waiting for email confirmation')), s.status === 'active' && run(s, 'suspend', 'Suspend'),
+    s.role === 'admin' && s.status !== 'pending' && s.status !== 'removed' && h('span', { class: 'tag' }, s.viewOnly ? 'view only' : 'publishing'),
+    s.role === 'admin' && [s.status === 'pending' && (s.confirmed ? [run(s, 'approve', 'Approve for publishing', ''), run(s, 'approve-view', 'Approve as view only', 'second')] : h('span', { class: 'muted' }, 'waiting for email confirmation')), s.status === 'active' && run(s, 'suspend', 'Suspend'),
+      ['active', 'suspended'].includes(s.status) && (s.viewOnly ? run(s, 'publishing', 'Allow publishing') : run(s, 'view-only', 'Make view only')),
       s.status === 'suspended' && run(s, 'restore', 'Restore'), s.status !== 'removed' && run(s, 'remove', 'Remove', 'danger')]))));
 }
 async function activity() {
@@ -199,8 +218,13 @@ async function route() {
   onLive = () => {};
   const [, first, token] = location.hash.split('/');
   if (first === 'confirm') return confirmRequest(token);
-  if (!session.user) return signedOut();
+  if (!session.user) { banner.hidden = true; return signedOut(); }
   const [, name = 'items', arg] = location.hash.split('/');
+  // The main admin can change someone's mode at any time, so ask again on every page.
+  const me = await api('/api/admin/me');
+  if (!me.user) return start();
+  session.user = me.user;
+  banner.hidden = !me.user.viewOnly;
   const links = [['items', 'Items'], ['categories', 'Categories'], ['orders', 'Orders'], ['chats', 'Chats'],
     ...(session.user.role === 'owner' ? [['team', 'Admins'], ['activity', 'Activity']] : []), ['profile', 'Profile']];
   nav.replaceChildren(...links.map(([r, t]) => h('a', { href: `#/${r}`, 'aria-current': r === name && 'page' }, t)));

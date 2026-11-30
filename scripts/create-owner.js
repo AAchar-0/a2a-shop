@@ -27,7 +27,7 @@ try {
   const hash = await hashPassword(password);
   const existing = await one(`SELECT id FROM users WHERE lower(email) = $1 AND kind = 'staff'`, [email]);
   if (existing) {
-    // Also the recovery path if you lose your phone: it clears two-step sign-in so you can set it up again.
+    // Also the recovery path if the owner loses their phone: it clears two-step sign-in so you can set it up again.
     await query(`UPDATE users SET role='owner', status='active', name=$2, password_hash=$3, totp_enabled=false, totp_secret=NULL, totp_last_step=0 WHERE id=$1`, [existing.id, name, hash]);
     await query('DELETE FROM sessions WHERE user_id = $1', [existing.id]);
     await query('DELETE FROM recovery_codes WHERE user_id = $1', [existing.id]);

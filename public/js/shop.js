@@ -53,23 +53,31 @@ async function home() {
     if (n !== request || mine !== page) return; // a newer search has started
     if (!after) grid.replaceChildren();
     grid.append(...data.items.map(card));
-    note.textContent = grid.children.length ? '' : 'Nothing matches yet. Try another word or category.';
+    note.textContent = grid.children.length ? '' : 'We could not find anything for that. Try another word or pick a different category.';
     more.replaceChildren(data.next ? act('Show more', () => load(data.next)) : '');
   }
   let timer;
-  const search = h('input', { type: 'search', class: 'grow', placeholder: 'Search shoes, phones, bags…', 'aria-label': 'Search', value: filters.q, maxlength: '80',
+  const search = h('input', { type: 'search', class: 'grow', placeholder: 'Search for an item', 'aria-label': 'Search', value: filters.q, maxlength: '80',
     oninput: (e) => { clearTimeout(timer); timer = setTimeout(() => { filters.q = e.target.value; load(); }, 250); } });
   const sort = h('select', { 'aria-label': 'Sort', onchange: (e) => { filters.sort = e.target.value; load(); } },
-    [['new', 'Newest'], ['cheap', 'Price: low first'], ['dear', 'Price: high first']].map(([v, t]) => h('option', { value: v }, t)));
+    [['new', 'Newest first'], ['cheap', 'Price, lowest first'], ['dear', 'Price, highest first']].map(([v, t]) => h('option', { value: v }, t)));
   sort.value = filters.sort;
   const chips = h('div', { class: 'chips' });
   const categories = await api('/api/categories');
   const drawChips = () => chips.replaceChildren(...[{ id: '', name: 'All' }, ...categories].map((c) =>
     h('button', { type: 'button', 'aria-pressed': String(String(c.id) === filters.category), onclick: () => { filters.category = String(c.id); drawChips(); load(); } }, c.name)));
   drawChips();
-  show(h('section', { class: 'hero' }, h('h1', {}, 'Find it. Pay with M-Pesa. Done.'), h('p', {}, 'Every sale is completed inside A2A Shop, so you are protected.'),
+  show(h('section', { class: 'intro' }, h('h1', {}, 'What are you looking for?'), h('p', {}, 'Search by name or pick a category. When you find something you like, you can pay for it with M-Pesa right here.'),
     h('div', { class: 'row' }, search, h('div', {}, sort))), chips, grid, note, more);
   await load();
+}
+
+// The extra button an admin can add to an item (for example "View live website"). It appears only when
+// the admin has set a link. The server already checks the link; this check is a second safety net.
+function linkButton(action) {
+  if (!action?.url || !action?.label || !/^(https?:\/\/|mailto:|tel:)/i.test(action.url)) return null;
+  const web = /^https?:/i.test(action.url);
+  return h('p', {}, h('a', { class: 'button second', href: action.url, target: web && '_blank', rel: web && 'noopener noreferrer' }, action.label));
 }
 
 async function item(id) {
@@ -87,15 +95,15 @@ async function item(id) {
 
   let action;
   if (data.soldOut) {
-    action = [h('p', { class: 'tag' }, 'Out of stock'), h('p', {}, 'This one has been bought.'),
+    action = [h('p', { class: 'tag' }, 'Out of stock'), h('p', {}, 'Someone has already bought this item.'),
       act('Request a similar product', () => { aboutItem = data; go('#/chat'); }, 'second')];
   } else if (!session.user) {
     action = [h('a', { class: 'button', href: '#/login' }, 'Sign in to buy')];
   } else if (!config.payments) {
-    action = [h('p', { class: 'safety' }, 'M-Pesa payments are not switched on yet. Message us in chat.')];
+    action = [h('p', { class: 'safety' }, 'M-Pesa payments are not available yet. Send us a message in chat and we will help.')];
   } else {
-    action = [config.paymentsTestMode && h('p', { class: 'safety' }, 'M-Pesa is connected to Safaricom’s test system. No real goods are sold yet.'),
-      data.onHold && h('p', { class: 'safety' }, 'Another customer is paying for this right now.'),
+    action = [config.paymentsTestMode && h('p', { class: 'safety' }, 'M-Pesa is running in test mode. No real money is taken and nothing is delivered yet.'),
+      data.onHold && h('p', { class: 'safety' }, 'Another customer is paying for this item right now.'),
       form([field('M-Pesa phone number', 'phone', { type: 'tel', required: true, placeholder: '0712 345 678', autocomplete: 'tel' }),
         field('Delivery details', 'delivery', { tag: 'textarea', required: true, maxlength: '300', placeholder: 'Town, street or pickup point' })],
       `Pay ${money(data.price)}`, async (f) => {
@@ -106,7 +114,7 @@ async function item(id) {
   show(h('div', { class: 'two' },
     h('div', {}, h('div', { class: `photo big ${data.soldOut ? 'sold' : ''}` }, data.images.length && main), thumbs, caption),
     h('div', {}, h('p', { class: 'muted' }, data.category), h('h1', {}, data.title), h('p', { class: 'price' }, money(data.price)),
-      h('p', { class: 'pre' }, data.description), h('div', { class: 'panel' }, action),
+      h('p', { class: 'pre' }, data.description), linkButton(data.action), h('div', { class: 'panel' }, action),
       session.user && !data.soldOut && h('p', {}, act('Ask about this item', () => { aboutItem = data; go('#/chat'); })))));
   pick(0);
 }
@@ -123,9 +131,9 @@ async function order(ref) {
     const o = await api(`/api/orders/${encodeURIComponent(ref)}`);
     if (mine !== page) return;
     box.replaceChildren(h('h1', {}, STATUS[o.status]), ...orderLine(o),
-      h('p', {}, o.status === 'pending' ? 'Enter your M-Pesa PIN on your phone. This page updates by itself.'
+      h('p', {}, o.status === 'pending' ? 'Check your phone and enter your M-Pesa PIN. This page will update on its own.'
         : o.status === 'paid' ? 'Thank you. We will arrange delivery with you in chat.'
-          : o.status === 'failed' ? 'The payment did not complete. If money left your M-Pesa, message us in chat.' : 'An admin will message you in chat.'),
+          : o.status === 'failed' ? 'The payment did not go through. If money left your M-Pesa account, please message us in chat.' : 'An admin will message you in chat.'),
       h('div', { class: 'row' }, h('a', { class: 'button', href: '#/chat' }, 'Open chat'), h('a', { class: 'button ghost', href: `#/item/${o.itemId}` }, 'Back to item')));
     if (o.status !== 'pending' || tries > 100) return;
     await new Promise((r) => setTimeout(r, 3000));
@@ -134,7 +142,7 @@ async function order(ref) {
 
 async function orders() {
   const list = await api('/api/orders');
-  show(h('h1', {}, 'My orders'), list.length ? h('ul', { class: 'list' }, list.map((o) => h('li', {}, orderLine(o), h('a', { href: `#/order/${o.ref}` }, 'Details')))) : h('p', {}, 'No orders yet.'));
+  show(h('h1', {}, 'My orders'), list.length ? h('ul', { class: 'list' }, list.map((o) => h('li', {}, orderLine(o), h('a', { href: `#/order/${o.ref}` }, 'Details')))) : h('p', {}, 'You have not placed any orders yet.'));
 }
 
 async function chat() {
@@ -150,7 +158,7 @@ async function chat() {
     el.querySelector('textarea').value = '';
     await refresh();
   });
-  show(h('h1', {}, 'Chat with A2A Shop'), h('p', { class: 'safety' }, 'Keep it here. Pay only with the Pay button in this shop. We never ask for your PIN or password.'), box, send);
+  show(h('h1', {}, 'Chat with A2A Shop'), h('p', { class: 'muted' }, 'Please only pay with the Pay button on an item page. We will never ask for your M-Pesa PIN or your password.'), box, send);
   onLive = () => refresh().then(drawNav);
   await refresh();
   drawNav();
@@ -195,20 +203,33 @@ function register() {
   'Create account', async (f) => done((await api('/api/auth/register', { method: 'POST', body: f })).message)));
 }
 function forgot() {
-  authPage('Reset password', form(emailField(), 'Email me a link', async (f) => done((await api('/api/auth/forgot', { method: 'POST', body: f })).message)));
+  const noAccount = h('p', {});
+  authPage('Reset password', form(emailField(), 'Send me a code', async (f) => {
+    noAccount.replaceChildren();
+    try {
+      const r = await api('/api/auth/forgot', { method: 'POST', body: f });
+      enterCode(f.email.trim(), r.message);
+    } catch (err) {
+      if (err.status === 404) noAccount.replaceChildren(h('a', { class: 'button second', href: '#/register' }, 'Create account'));
+      throw err;
+    }
+  }), noAccount);
 }
-function reset(token) {
-  authPage('Choose a new password', form(field('New password', 'password', { type: 'password', required: true, minlength: '10', autocomplete: 'new-password' }), 'Save', async (f) => {
-    await api('/api/auth/reset', { method: 'POST', body: { token, ...f } });
+function enterCode(email, message) {
+  authPage('Enter your code', h('p', {}, message), form([
+    field('6-digit code', 'code', { required: true, inputmode: 'numeric', autocomplete: 'one-time-code', maxlength: '7' }),
+    field('New password', 'password', { type: 'password', required: true, minlength: '10', autocomplete: 'new-password' }),
+  ], 'Change password', async (f) => {
+    await api('/api/auth/reset', { method: 'POST', body: { email, ...f } });
     done('Password changed.');
-  }));
+  }), h('p', {}, act('Use a different email or send a new code', () => forgot())));
 }
 async function verify(token) {
   await api('/api/auth/verify', { method: 'POST', body: { token } });
   authPage('Email confirmed', h('a', { class: 'button', href: '#/' }, 'Go to the shop'));
 }
 
-const routes = { '': home, item, order, orders, chat, account, login, register, forgot, reset, verify };
+const routes = { '': home, item, order, orders, chat, account, login, register, forgot, verify };
 async function route() {
   page += 1;
   onLive = () => {};
@@ -219,6 +240,10 @@ async function route() {
   catch (e) { show(h('div', { class: 'panel narrow' }, h('p', {}, e.message), h('a', { href: '#/' }, 'Back to the shop'))); }
   window.scrollTo(0, 0);
   drawNav();
+}
+
+for (const link of document.querySelectorAll('a[href="#/"]')) {
+  link.addEventListener('click', () => { if (location.hash === '#/') window.scrollTo(0, 0); });
 }
 
 config = await api('/api/config');

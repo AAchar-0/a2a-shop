@@ -39,7 +39,7 @@ export async function findSession(req, kind, { touch = true } = {}) {
   if (!token) return null;
   const row = await one(
     `SELECT s.token_hash, s.mfa_pending, s.last_seen < now() - interval '1 minute' AS stale,
-            u.id, u.kind, u.role, u.name, u.email, u.totp_enabled, u.email_verified_at, (u.avatar IS NOT NULL) AS has_avatar
+            u.id, u.kind, u.role, u.view_only, u.name, u.email, u.totp_enabled, u.email_verified_at, (u.avatar IS NOT NULL) AS has_avatar
        FROM sessions s JOIN users u ON u.id = s.user_id
       WHERE s.token_hash = $1 AND u.kind = $2 AND u.status = 'active'
         AND s.expires_at > now() AND s.last_seen > now() - make_interval(mins => $3)`,
@@ -48,6 +48,24 @@ export async function findSession(req, kind, { touch = true } = {}) {
   if (row.stale && touch) await query('UPDATE sessions SET last_seen = now() WHERE token_hash = $1', [row.token_hash]);
   return { ...row, csrf: csrfFor(token) };
 }
+
+// View only admins may only read. The few exceptions are their own account, and the item and photo routes,
+// which check for themselves that nothing customers can see is changed. Anything not listed is refused,
+// so a new route is closed to them until someone decides otherwise.
+export const VIEW_ONLY_MESSAGE = 'You are on view only mode, so you cannot do this.';
+const VIEW_ONLY_MAY = [
+  ['POST', /^\/api\/admin\/auth\/(logout|mfa\/setup|mfa\/enable)$/],
+  ['PATCH', /^\/api\/admin\/profile$/],
+  ['PUT', /^\/api\/admin\/profile\/avatar$/],
+  ['DELETE', /^\/api\/admin\/profile\/avatar$/],
+  ['POST', /^\/api\/admin\/profile\/password$/],
+  ['POST', /^\/api\/admin\/items$/],
+  ['PUT', /^\/api\/admin\/items\/\d+$/],
+  ['POST', /^\/api\/admin\/items\/\d+\/images$/],
+  ['PATCH', /^\/api\/admin\/images\/\d+$/],
+  ['DELETE', /^\/api\/admin\/images\/\d+$/],
+];
+const viewOnlyMay = (req) => VIEW_ONLY_MAY.some(([method, path]) => method === req.method && path.test(req.path));
 
 // Middleware factory. status is re-read from the database on every request,
 // so an admin you remove loses access immediately.
@@ -60,6 +78,7 @@ function requireKind(kind, { allowMfaPending = false, owner = false } = {}) {
     if (!['GET', 'HEAD'].includes(req.method) && !safeEqual(req.get('x-csrf-token') || '', user.csrf)) {
       throw new HttpError(403, 'Your page is out of date. Refresh and try again.');
     }
+    if (user.view_only && !['GET', 'HEAD'].includes(req.method) && !viewOnlyMay(req)) throw new HttpError(403, VIEW_ONLY_MESSAGE);
     req.user = user;
     next();
   };
@@ -70,7 +89,7 @@ export const staffSetup = requireKind('staff', { allowMfaPending: true });
 export const owner = requireKind('staff', { owner: true });
 
 export const publicUser = (u) => ({
-  id: u.id, name: u.name, email: u.email, role: u.role, hasAvatar: u.has_avatar,
+  id: u.id, name: u.name, email: u.email, role: u.role, viewOnly: Boolean(u.view_only), hasAvatar: u.has_avatar,
   verified: Boolean(u.email_verified_at),
 });
 

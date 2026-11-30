@@ -9,7 +9,7 @@ POSTGRES_PASSWORD=${db}
 APP_KEY=${randomBytes(32).toString('base64')}
 PUBLIC_URL=http://localhost:3000
 
-# M-Pesa (see docs/03-mpesa.md)
+# M-Pesa (values come from your Safaricom Daraja account)
 MPESA_ENV=sandbox
 MPESA_CONSUMER_KEY=
 MPESA_CONSUMER_SECRET=

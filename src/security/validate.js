@@ -14,6 +14,21 @@ export function str(v, name, { min = 0, max = 200, multiline = false } = {}) {
   if ((multiline ? /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/ : /[\u0000-\u001F\u007F]/).test(s)) throw bad(`${name} contains invalid characters`);
   return s;
 }
+// An optional link an admin pastes in. Only web, email and phone links are accepted, so "javascript:" and
+// "data:" style links (which can run code) are refused. Returns the cleaned link, or '' when left empty.
+export function link(v, name = 'Link') {
+  const s = str(v, name, { max: 500 });
+  if (!s) return '';
+  if (/\s/.test(s)) throw bad(`${name} cannot contain spaces`);
+  let u;
+  try { u = new URL(s); } catch { throw bad(`${name} must be a full address, for example https://example.com`); }
+  if (!['https:', 'http:', 'mailto:', 'tel:'].includes(u.protocol)) throw bad(`${name} must start with https://, http://, mailto: or tel:`);
+  const web = u.protocol === 'https:' || u.protocol === 'http:';
+  // A name or password before the "@" is a known trick for disguising where a link really goes.
+  if (web && (!u.hostname || u.username || u.password)) throw bad(`${name} is not a valid web address`);
+  if (u.href.length > 500) throw bad(`${name} is too long`);
+  return u.href;
+}
 export function int(v, name, min, max) {
   const n = typeof v === 'string' && /^\d{1,12}$/.test(v) ? Number(v) : v;
   if (!Number.isInteger(n) || n < min || n > max) throw bad(`${name} must be a whole number from ${min} to ${max}`);
