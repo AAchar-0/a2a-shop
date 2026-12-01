@@ -46,8 +46,10 @@ export async function startAssistant() {
     if (!log.children.length) say('Hello. What are you looking for?', false);
     input.focus();
   }
+  // Always visible under the cat, even after the speech bubble has gone.
+  const hint = h('button', { type: 'button', class: 'assistant-hint', onclick: () => open(true) }, "Can't find what you're looking for? Let me help");
   window.addEventListener('hashchange', () => { panel.hidden = true; }); // out of the way on a new page
   bubble.textContent = state.offHours ? 'It is off hours. I can help you: ask the assistant.' : 'Ask the assistant for help';
-  document.body.append(h('div', { class: 'assistant' }, panel, bubble, cat));
+  document.body.append(h('div', { class: 'assistant' }, panel, bubble, cat, hint));
   setTimeout(() => { bubble.hidden = true; }, 12000); // get out of the way of the page
 }

@@ -6,7 +6,7 @@ import { client, findSession } from '../auth.js';
 import { limit, floodGuard, hit } from '../security/http.js';
 import { safeEqual } from '../security/crypto.js';
 import * as v from '../security/validate.js';
-import { VISIBLE, createOrder, handleCallback, postMessage } from '../orders.js';
+import { VISIBLE, createOrder, createBatch, handleCallback, postMessage } from '../orders.js';
 import { openStream } from '../events.js';
 import { getRates } from '../rates.js';
 
@@ -108,7 +108,7 @@ shop.get('/media/item/:id/:variant', async (req, res) => {
 // ---------- shopping cart ----------
 shop.get('/api/cart', client, async (req, res) => {
   const rows = await many(
-    `SELECT i.id, i.title, i.price_kes AS price, (i.stock = 0) AS "soldOut", (${VISIBLE()}) AS visible,
+    `SELECT i.id, i.title, i.price_kes AS price, i.delivery_mode AS mode, (i.stock = 0) AS "soldOut", (${VISIBLE()}) AS visible,
             (SELECT id FROM item_images WHERE item_id = i.id ORDER BY id LIMIT 1) AS image
        FROM cart_items c JOIN items i ON i.id = c.item_id WHERE c.user_id = $1 ORDER BY c.added_at`, [req.user.id]);
   res.json(rows.map(({ visible, image, ...r }) => ({
@@ -153,11 +153,42 @@ shop.post('/api/orders', client, limit('order', 10, 600), async (req, res) => {
   res.status(201).json(order);
 });
 
-const ORDER_FIELDS = `o.ref, o.status, o.amount_kes AS amount, o.receipt, o.created_at AS "createdAt", o.fulfilled_at AS "fulfilledAt", i.id AS "itemId", i.title, o.delivery_mode AS mode, o.delivery, o.lat, o.lon`;
+// Pay for several cart items with one M-Pesa prompt.
+shop.post('/api/orders/batch', client, limit('order', 10, 600), async (req, res) => {
+  if (!mpesaConfigured()) throw new v.HttpError(503, 'M-Pesa payments are not set up yet');
+  if (config.requireVerifiedEmail && !req.user.email_verified_at) throw new v.HttpError(403, 'Confirm your email first');
+  if (!Array.isArray(req.body.itemIds) || req.body.itemIds.length < 2 || req.body.itemIds.length > 20) throw new v.HttpError(400, 'Choose between 2 and 20 items');
+  const itemIds = req.body.itemIds.map((n) => v.id(n));
+  if (new Set(itemIds).size !== itemIds.length) throw new v.HttpError(400, 'Each item can only be chosen once');
+  const input = {
+    itemIds, phone: v.phone(req.body.phone),
+    expected: req.body.expected ? v.int(req.body.expected, 'Total', 1, 5000000) : null, // the total the customer saw
+    delivery: v.str(req.body.delivery, 'Delivery details', { max: 300, multiline: true }),
+    location: place(req.body.location),
+  };
+  await hit(`stk-phone:${input.phone}`, 5, 3600);
+  await hit(`stk-ip:${req.ip}`, 30, 3600);
+  const order = await createBatch(req.user, input);
+  res.status(201).json(order);
+});
+
+// The receipt of a payment made for several items is kept on the first order of the group; every order shows it.
+const ORDER_FIELDS = `o.ref, o.status, o.amount_kes AS amount, coalesce(o.receipt, (SELECT l.receipt FROM orders l WHERE l.batch_ref = o.batch_ref AND l.receipt IS NOT NULL LIMIT 1)) AS receipt, o.created_at AS "createdAt", o.fulfilled_at AS "fulfilledAt", i.id AS "itemId", i.title, o.delivery_mode AS mode, o.delivery, o.lat, o.lon`;
 shop.get('/api/orders', client, async (req, res) => {
   res.json(await many(`SELECT ${ORDER_FIELDS} FROM orders o JOIN items i ON i.id = o.item_id WHERE o.user_id = $1 ORDER BY o.id DESC LIMIT 50`, [req.user.id]));
 });
 shop.get('/api/orders/:ref', client, async (req, res) => {
+  if (req.query.group) { // everything that was paid with the same M-Pesa prompt
+    const rows = await many(`SELECT ${ORDER_FIELDS}, o.id FROM orders o JOIN items i ON i.id = o.item_id
+      WHERE o.user_id = $2 AND o.batch_ref = (SELECT batch_ref FROM orders WHERE ref = $1 AND user_id = $2) ORDER BY o.id`, [String(req.params.ref), req.user.id]);
+    if (!rows.length) throw new v.HttpError(404, 'Order not found');
+    const has = (s) => rows.some((r) => r.status === s);
+    const every = (s) => rows.every((r) => r.status === s);
+    const status = every('paid') ? 'paid' : has('pending') ? 'pending' : every('failed') ? 'failed' : has('review') ? 'review' : has('refund_due') ? 'refund_due' : every('refunded') ? 'refunded' : 'paid';
+    return res.json({ ref: rows[0].ref, status, amount: rows.reduce((n, r) => n + r.amount, 0), receipt: rows.find((r) => r.receipt)?.receipt || null,
+      createdAt: rows[0].createdAt, delivery: rows.find((r) => r.delivery)?.delivery || '', lat: rows.find((r) => r.lat !== null)?.lat ?? null, lon: rows.find((r) => r.lon !== null)?.lon ?? null,
+      mode: rows.every((r) => r.mode === 'online') ? 'online' : 'physical', items: rows.map(({ id, ...r }) => r) });
+  }
   // "AND o.user_id = $2" is what stops one customer reading another's order.
   const order = await one(`SELECT ${ORDER_FIELDS} FROM orders o JOIN items i ON i.id = o.item_id WHERE o.ref = $1 AND o.user_id = $2`, [String(req.params.ref), req.user.id]);
   if (!order) throw new v.HttpError(404, 'Order not found');

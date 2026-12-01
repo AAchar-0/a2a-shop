@@ -12,8 +12,8 @@ h2{font-size:1.2rem;margin:1.5rem 0 .6rem}
 img{max-width:100%;display:block}
 :focus-visible{outline:3px solid var(--second);outline-offset:2px}
 
-/* Header: home icon, name, links, theme button. On small screens the links drop to a second row
-   so the theme button always stays in the top right corner. */
+/* Header: home icon, name, links, theme button. On small screens it is always ONE row (home icon, shop name,
+   the person's name and picture, and a menu button); the links and the theme choices live in the drop-down menu. */
 header{position:sticky;top:0;z-index:5;background:var(--bg);border-bottom:3px solid var(--accent)}
 .bar{max-width:1140px;margin:0 auto;padding:.5rem 1rem;display:flex;gap:.5rem;align-items:center;flex-wrap:wrap}
 .home{order:0}
@@ -24,9 +24,34 @@ nav:empty{display:none}
 nav a{color:var(--ink);text-decoration:none;padding:.4rem .65rem;border-radius:8px}
 nav a[aria-current="page"]{background:var(--accent-soft)}
 [data-theme-toggle]{order:3}
+.who,.menu-btn,.theme-row{display:none}
+@media(min-width:901px){.menu,.menu[hidden]{display:contents}}
+
 @media(max-width:900px){
-  [data-theme-toggle]{order:2}
-  nav{order:3;flex-basis:100%}
+  .bar{flex-wrap:nowrap;gap:.4rem;padding:.4rem .75rem}
+  .bar>[data-theme-toggle]{display:none}
+  .brand{font-size:1.15rem;white-space:nowrap;min-width:0;overflow:hidden;text-overflow:ellipsis}
+  .home{width:2.25rem;height:2.25rem}
+  .home svg{width:1.3rem;height:1.3rem}
+  .who:not([hidden]){order:2;display:flex;align-items:center;gap:.4rem;min-width:0;color:var(--ink);text-decoration:none;font-weight:600}
+  .who-name{max-width:5.5rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .who .avatar{width:32px;height:32px}
+  .menu-btn{order:3;display:grid;place-items:center;flex:none;width:2.5rem;height:2.5rem;padding:0;border:0;border-radius:8px;background:transparent;color:var(--ink)}
+  .menu-btn:hover{filter:none;background:var(--accent-soft)}
+  .menu-btn svg{display:block;width:1.5rem;height:1.5rem}
+  .menu{position:absolute;top:100%;right:.5rem;margin-top:.35rem;z-index:6;width:min(17rem,calc(100vw - 1rem));max-height:calc(100vh - 5rem);overflow-y:auto;padding:.5rem;background:var(--bg);border:1px solid var(--line);border-radius:14px}
+  .menu[hidden]{display:none}
+  .theme-row{display:flex;justify-content:center;gap:.6rem;padding:.2rem 0 .6rem;margin-bottom:.4rem;border-bottom:1px solid var(--line)}
+  .theme-row .icon-btn{width:2.5rem;height:2.5rem}
+  .theme-row .icon-btn[aria-pressed="true"]{background:var(--accent-soft);border-color:var(--accent)}
+  .menu nav{flex-direction:column;align-items:stretch;flex-wrap:nowrap;gap:.1rem}
+  .menu nav a{padding:.65rem .75rem}
+  .menu nav .profile-link{display:none}
+  /* The header's bottom border is the scroll progress bar. */
+  header{border-bottom-color:var(--line)}
+  header::after{content:"";position:absolute;left:0;bottom:-3px;width:100%;height:3px;background:var(--second);transform-origin:left center;transform:scaleX(var(--scroll-progress,0));will-change:transform;pointer-events:none}
+  html.progress-scroll{scrollbar-width:none}
+  html.progress-scroll::-webkit-scrollbar{display:none;width:0;height:0}
 }
 
 button,.button{font:inherit;font-weight:600;cursor:pointer;border:1px solid transparent;border-radius:8px;padding:.55rem 1.1rem;background:var(--accent);color:var(--on);text-decoration:none;display:inline-block}
@@ -99,6 +124,7 @@ label{display:block;font-weight:600;margin:.7rem 0 .25rem}
 .big{border-radius:16px;width:fit-content;max-width:100%;margin-inline:auto}
 .big img{width:auto;max-width:100%;max-height:75vh}
 .big:empty{width:100%}
+.big img{cursor:zoom-in}
 .thumbs{display:flex;gap:.4rem;flex-wrap:wrap;margin-top:.5rem}
 .thumbs button{padding:0;height:68px;border-radius:10px;overflow:hidden;border:2px solid var(--line);background:none}
 .thumbs button[aria-pressed="true"]{border-color:var(--second)}
@@ -150,7 +176,14 @@ html.scroll-dragging .scroll-thumb{cursor:grabbing}
 .confirm h2{margin-top:0}
 .confirm p{margin:.35rem 0;overflow-wrap:anywhere}
 .map iframe{width:100%;height:200px;border:1px solid var(--line);border-radius:12px;margin:.4rem 0}
-.cart-pic{width:64px;height:64px;object-fit:cover;border-radius:8px}
+.cart-pic{width:72px;height:72px;flex:none;border-radius:8px;overflow:hidden;background:var(--line)}
+.cart-pic img{width:100%;height:100%;object-fit:cover}
+.pick{display:grid;place-items:center;margin:0;cursor:pointer}
+.pick input{width:1.3rem;height:1.3rem;padding:0;margin:0}
+.cart-row.picked{border-color:var(--accent)}
+.cart-bar{position:sticky;bottom:0;z-index:4;margin-top:1rem;padding:.7rem 0;background:var(--bg);border-top:1px solid var(--line)}
+.cart-bar>*{margin:.2rem 0}
+html.has-bar .assistant{bottom:8rem}
 
 /* The assistant: a cat button in the bottom corner. */
 .assistant{position:fixed;right:1rem;bottom:1rem;z-index:15;display:flex;flex-direction:column;align-items:flex-end;gap:.5rem;pointer-events:none}
@@ -158,14 +191,16 @@ html.custom-scroll .assistant{right:56px}
 html.custom-scroll .assistant-panel{width:min(22rem,calc(100vw - 5rem))}
 .assistant>*{pointer-events:auto}
 .assistant [hidden]{display:none}
-.assistant-cat{width:3.6rem;height:3.6rem;padding:.2rem;border-radius:50%;background:var(--bg);border:1px solid var(--line)}
+.assistant-cat{width:3.2rem;height:3.2rem;padding:.2rem;border-radius:50%;background:var(--accent);border:1px solid var(--line)}
+.assistant-hint{max-width:9rem;padding:.2rem .5rem;font-size:.68rem;font-weight:500;line-height:1.3;text-align:center;color:var(--ink);background:transparent;border:1px solid var(--line);border-radius:8px}
+.assistant-hint:hover{filter:none;background:transparent}
 .assistant-cat img{width:100%;height:100%}
 .assistant-bubble{max-width:15rem;font-size:.9rem;background:var(--surface);color:var(--ink);border:1px solid var(--line);border-radius:14px 14px 4px 14px;text-align:left}
 .assistant-panel{width:min(22rem,calc(100vw - 2rem));background:var(--surface);border:1px solid var(--line);border-radius:18px;padding:.8rem}
 .assistant-panel[hidden]{display:none}
 .assistant-panel .chat{max-height:40vh}
 .assistant-panel p{margin:.4rem 0}
-footer{padding-bottom:5.5rem}
+footer{padding-bottom:6.5rem}
 
 /* Admin roles and performance. */
 .roles{display:flex;gap:.8rem;flex-wrap:wrap;align-items:center;margin-top:.5rem}
@@ -175,3 +210,15 @@ footer{padding-bottom:5.5rem}
 .figures div{border:1px solid var(--line);border-radius:10px;padding:.35rem .6rem;background:var(--bg)}
 .figures dt{font-size:.8rem;color:var(--muted)}
 .figures dd{margin:0;font-weight:800}
+
+/* Photo viewer: one picture at full width with its description under it. Swipe (or drag, or use the arrow keys). */
+html.viewer-open{overflow:hidden}
+.viewer{width:100vw;height:100vh;height:100dvh;max-width:none;max-height:none;margin:0;padding:0;border:0;background:var(--bg);color:var(--ink)}
+.viewer[open]{display:flex;flex-direction:column}
+.viewer::backdrop{background:var(--bg)}
+.viewer-top{display:flex;align-items:center;justify-content:space-between;gap:.5rem;padding:.5rem .75rem;border-bottom:1px solid var(--line)}
+.viewer-count{font-weight:800}
+.viewer-stage{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;touch-action:pan-y;overscroll-behavior:contain;user-select:none;-webkit-user-select:none}
+.viewer-slide img{display:block;width:100%;max-width:none;height:auto;pointer-events:none}
+.viewer-text{margin:0;padding:.8rem 1rem 1.5rem}
+.viewer-text[hidden]{display:none}

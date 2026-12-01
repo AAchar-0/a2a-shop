@@ -608,6 +608,41 @@ test('cart: private to each customer, only items on sale, emptied of what gets p
   assert.equal((await cat.get('/api/cart')).data.length, 0);
 });
 
+test('cart: several items are paid with one M-Pesa prompt, settle together, and a wrong amount sends all of them to review', async () => {
+  await app.db.query('DELETE FROM rate_limits');
+  const gus = await client('gus');
+  const a = await newItem({ price: 1000 });
+  const b = await newItem({ price: 1500 });
+  await gus.put(`/api/cart/${a}`);
+  await gus.put(`/api/cart/${b}`);
+  assert.equal((await gus.post('/api/orders/batch', { itemIds: [a, b], phone: '0733333333', delivery: 'Nairobi CBD pickup', expected: 1 })).status, 409, 'a total the customer did not see is refused');
+  assert.equal((await one('SELECT sum(reserved)::int AS n FROM items WHERE id = ANY($1)', [[a, b]])).n, 0, 'nothing is held after a refusal');
+  const before = app.mpesa.pushes.length;
+  const made = await gus.post('/api/orders/batch', { itemIds: [a, b], phone: '0733333333', delivery: 'Nairobi CBD pickup', expected: 2500 });
+  assert.equal(made.status, 201);
+  assert.equal(app.mpesa.pushes.length, before + 1, 'one prompt for everything');
+  const push = app.mpesa.pushes.at(-1);
+  assert.equal(push.Amount, 2500);
+  assert.equal((await gus.get(`/api/orders/${made.data.ref}?group=1`)).data.status, 'pending');
+  app.mpesa.query = { ResultCode: '0' };
+  await callback(made.data.ref, push.id, { amount: 2500, receipt: 'QKTBATCH01' });
+  const group = (await gus.get(`/api/orders/${made.data.ref}?group=1`)).data;
+  assert.deepEqual([group.status, group.items.length, group.receipt, group.amount], ['paid', 2, 'QKTBATCH01', 2500]);
+  for (const id of [a, b]) assert.deepEqual(await one('SELECT stock, reserved FROM items WHERE id=$1', [id]), { stock: 0, reserved: 0 });
+  assert.equal((await gus.get('/api/cart')).data.length, 0, 'paid items leave the cart');
+
+  const c = await newItem({ price: 700 });
+  const d = await newItem({ price: 800 });
+  const second = await gus.post('/api/orders/batch', { itemIds: [c, d], phone: '0733333333', delivery: 'Nairobi CBD pickup', expected: 1500 });
+  assert.equal(second.status, 201);
+  await callback(second.data.ref, app.mpesa.pushes.at(-1).id, { amount: 1, receipt: 'QKTBATCH02' });
+  assert.equal((await gus.get(`/api/orders/${second.data.ref}?group=1`)).data.status, 'review', 'a wrong amount puts every item of the payment in review');
+  const lead = await one('SELECT id FROM orders WHERE ref=$1', [second.data.ref]);
+  assert.equal((await admin.post(`/api/admin/orders/${lead.id}/release`)).status, 200);
+  assert.equal((await gus.get(`/api/orders/${second.data.ref}?group=1`)).data.status, 'failed');
+  assert.equal((await one('SELECT sum(reserved)::int AS n FROM items WHERE id = ANY($1)', [[c, d]])).n, 0, 'closing frees every item');
+});
+
 test('roles limit what an admin can do; categories and performance belong to the main admin', async () => {
   await app.db.query('DELETE FROM rate_limits');
   const email = 'rolly@example.com';

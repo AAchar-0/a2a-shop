@@ -242,3 +242,13 @@ CREATE TABLE IF NOT EXISTS performance_reports (
   data         jsonb NOT NULL,
   published_at timestamptz NOT NULL DEFAULT now()
 );
+-- Several cart items paid with one M-Pesa prompt: their orders share a batch_ref. The first order of the group
+-- carries the payment. Added only when missing, so existing shops are upgraded on the next start.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                  WHERE table_schema = current_schema() AND table_name = 'orders' AND column_name = 'batch_ref') THEN
+    ALTER TABLE orders ADD COLUMN batch_ref text;
+  END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS orders_batch ON orders (batch_ref) WHERE batch_ref IS NOT NULL;

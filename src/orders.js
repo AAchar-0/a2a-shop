@@ -42,7 +42,7 @@ export async function createOrder(user, { itemId, phone, delivery, location, exp
     if (!online && delivery.length < 3) throw new HttpError(400, 'Delivery details are required');
     const where = online ? null : location;
     if (item.stock - item.reserved < 1) throw new HttpError(409, item.stock === 0 ? 'Sorry, this item is out of stock' : 'Someone is paying for this item right now. Try again in a few minutes.');
-    const { rows: [mine] } = await db.query(`SELECT count(*)::int AS n, count(*) FILTER (WHERE item_id = $2)::int AS same FROM orders WHERE user_id = $1 AND status = 'pending'`, [user.id, itemId]);
+    const { rows: [mine] } = await db.query(`SELECT count(DISTINCT coalesce(batch_ref, id::text))::int AS n, count(*) FILTER (WHERE item_id = $2)::int AS same FROM orders WHERE user_id = $1 AND status = 'pending'`, [user.id, itemId]);
     if (mine.same > 0 || mine.n >= 2) throw new HttpError(409, 'Finish the payment prompt already on your phone first');
     await db.query('UPDATE items SET reserved = reserved + 1 WHERE id = $1', [item.id]);
     const { rows: [o] } = await db.query(
@@ -65,6 +65,56 @@ export async function createOrder(user, { itemId, phone, delivery, location, exp
   return one('SELECT ref, status, amount_kes FROM orders WHERE id = $1', [order.id]);
 }
 
+// Several items from the cart paid with ONE M-Pesa prompt. Each item still becomes its own order (so delivery,
+// refunds and stock work exactly as before); the orders share a "batch_ref". The first order of the group carries
+// the M-Pesa payment (its ref is the one Safaricom calls back, and it holds the receipt), and the group is always
+// settled, closed or sent for review together.
+export async function createBatch(user, { itemIds, phone, delivery, location, expected }) {
+  const orders = await tx(async (db) => {
+    await db.query('SELECT pg_advisory_xact_lock(727002, $1)', [user.id % 2147483647]);
+    const ids = [...new Set(itemIds)].sort((a, b) => a - b); // a fixed order prevents deadlocks
+    const items = [];
+    for (const id of ids) {
+      const { rows: [item] } = await db.query(`SELECT id, title, price_kes, stock, reserved, delivery_mode FROM items i WHERE id = $1 AND ${VISIBLE()} FOR UPDATE`, [id]);
+      if (!item) throw new HttpError(404, 'One of these items is no longer available. Reload your cart.');
+      if (item.stock - item.reserved < 1) throw new HttpError(409, item.stock === 0 ? `Sorry, "${item.title}" is out of stock` : `Someone is paying for "${item.title}" right now. Try again in a few minutes.`);
+      items.push(item);
+    }
+    const total = items.reduce((sum, i) => sum + i.price_kes, 0);
+    if (expected && expected !== total) throw new HttpError(409, 'The total has changed. Reload your cart to see the new total.');
+    if (items.some((i) => i.delivery_mode !== 'online') && delivery.length < 3) throw new HttpError(400, 'Delivery details are required');
+    const { rows: [mine] } = await db.query(`SELECT count(DISTINCT coalesce(batch_ref, id::text))::int AS n, count(*) FILTER (WHERE item_id = ANY($2::bigint[]))::int AS same FROM orders WHERE user_id = $1 AND status = 'pending'`, [user.id, ids]);
+    if (mine.same > 0 || mine.n >= 2) throw new HttpError(409, 'Finish the payment prompt already on your phone first');
+    const batchRef = newRef();
+    const made = [];
+    for (const item of items) {
+      await db.query('UPDATE items SET reserved = reserved + 1 WHERE id = $1', [item.id]);
+      const online = item.delivery_mode === 'online';
+      const { rows: [o] } = await db.query(
+        `INSERT INTO orders (ref, user_id, item_id, amount_kes, phone, delivery, status, delivery_mode, lat, lon, batch_ref) VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10) RETURNING *`,
+        [newRef(), user.id, item.id, item.price_kes, phone, online ? '' : delivery, item.delivery_mode, online ? null : (location?.lat ?? null), online ? null : (location?.lon ?? null), batchRef]); // prices always come from the database
+      made.push(o);
+    }
+    return { lead: made[0], total };
+  });
+  try {
+    const checkoutId = await stkPush({ amount: orders.total, phone, ref: orders.lead.ref });
+    await query('UPDATE orders SET checkout_id = $2, checked_at = now() WHERE id = $1', [orders.lead.id, checkoutId]);
+  } catch (e) {
+    console.error(`order ${orders.lead.ref}: ${e.message}`);
+    if (e.definite) {
+      await closeOrder(orders.lead.id, 'failed', 'The payment request could not be sent');
+      throw new HttpError(502, 'M-Pesa did not accept the request. Check the number and try again.');
+    }
+    // Unknown outcome: keep the reservations and let the callback or the checker settle the group.
+  }
+  return one('SELECT ref, status FROM orders WHERE id = $1', [orders.lead.id]).then((o) => ({ ...o, amount_kes: orders.total }));
+}
+
+// Every order paid together with this one (just itself when it was paid alone), in a fixed order.
+const groupIds = async (db, orderId) => (await db.query(
+  `SELECT o.id FROM orders o WHERE o.id = $1 OR (o.batch_ref IS NOT NULL AND o.batch_ref = (SELECT batch_ref FROM orders WHERE id = $1)) ORDER BY o.item_id, o.id`, [orderId])).rows.map((r) => r.id);
+
 async function releaseHold(db, order) {
   if (!order.holds_stock) return;
   await db.query('UPDATE items SET reserved = reserved - 1 WHERE id = $1', [order.item_id]);
@@ -80,41 +130,50 @@ const lockOrder = async (db, orderId) => {
 
 export function closeOrder(orderId, status, note, from = ['pending']) {
   return tx(async (db) => {
-    const order = await lockOrder(db, orderId);
-    if (!order || !from.includes(order.status)) return false;
-    await releaseHold(db, order);
-    await db.query('UPDATE orders SET status = $2, note = $3 WHERE id = $1', [order.id, status, note]);
-    return true;
+    let changed = false;
+    for (const id of await groupIds(db, orderId)) {
+      const order = await lockOrder(db, id);
+      if (!order || !from.includes(order.status)) continue;
+      await releaseHold(db, order);
+      await db.query('UPDATE orders SET status = $2, note = $3 WHERE id = $1', [order.id, status, note]);
+      changed = true;
+    }
+    return changed;
   });
 }
 
 // The only road to "paid". It is reached only after Safaricom itself confirms the payment.
 export function settlePaid(orderId, receipt = null) {
   return tx(async (db) => {
-    const order = await lockOrder(db, orderId);
-    if (!order) return;
-    if (['paid', 'refund_due', 'refunded'].includes(order.status)) {
-      if (receipt && !order.receipt) await db.query('UPDATE orders SET receipt = $2 WHERE id = $1', [order.id, receipt]);
-      return;
-    }
-    const { rows: [item] } = await db.query('SELECT * FROM items WHERE id = $1', [order.item_id]);
-    // A late payment (after we gave up) is honoured only if a unit is still free.
-    if (!order.holds_stock && (item.stock - item.reserved < 1 || item.status !== 'published')) {
-      await db.query(`UPDATE orders SET status = 'refund_due', receipt = $2, paid_at = now(), note = 'Paid late; item already gone' WHERE id = $1`, [order.id, receipt]);
-      await postMessage(db, { clientId: order.user_id, fromStaff: true, itemId: item.id, body: `We received your payment for order ${order.ref}, but the item was already sold. An admin will arrange your refund here.` });
-      return;
-    }
-    await db.query(
-      `UPDATE items SET stock = stock - 1, reserved = reserved - $2, version = version + 1,
-              sold_out_at = CASE WHEN stock - 1 = 0 THEN now() ELSE sold_out_at END WHERE id = $1`,
-      [item.id, order.holds_stock ? 1 : 0]);
-    await db.query(`UPDATE orders SET status = 'paid', holds_stock = false, receipt = coalesce($2, receipt), paid_at = now(), note = '' WHERE id = $1`, [order.id, receipt]);
-    await postMessage(db, { clientId: order.user_id, fromStaff: true, itemId: item.id, body: `Payment received for "${item.title}" (order ${order.ref}). ${order.delivery_mode === 'online' ? 'We will send it to you here in chat.' : 'We will arrange delivery with you here.'}` });
-    await db.query('DELETE FROM cart_items WHERE user_id = $1 AND item_id = $2', [order.user_id, order.item_id]);
+    const ids = await groupIds(db, orderId);
+    const lead = Math.min(...ids); // the order that carries the M-Pesa payment keeps the receipt
+    for (const id of ids) await settleOne(db, id, id === lead ? receipt : null);
   });
 }
+async function settleOne(db, orderId, receipt) {
+  const order = await lockOrder(db, orderId);
+  if (!order) return;
+  if (['paid', 'refund_due', 'refunded'].includes(order.status)) {
+    if (receipt && !order.receipt) await db.query('UPDATE orders SET receipt = $2 WHERE id = $1', [order.id, receipt]);
+    return;
+  }
+  const { rows: [item] } = await db.query('SELECT * FROM items WHERE id = $1', [order.item_id]);
+  // A late payment (after we gave up) is honoured only if a unit is still free.
+  if (!order.holds_stock && (item.stock - item.reserved < 1 || item.status !== 'published')) {
+    await db.query(`UPDATE orders SET status = 'refund_due', receipt = $2, paid_at = now(), note = 'Paid late; item already gone' WHERE id = $1`, [order.id, receipt]);
+    await postMessage(db, { clientId: order.user_id, fromStaff: true, itemId: item.id, body: `We received your payment for order ${order.ref}, but the item was already sold. An admin will arrange your refund here.` });
+    return;
+  }
+  await db.query(
+    `UPDATE items SET stock = stock - 1, reserved = reserved - $2, version = version + 1,
+            sold_out_at = CASE WHEN stock - 1 = 0 THEN now() ELSE sold_out_at END WHERE id = $1`,
+    [item.id, order.holds_stock ? 1 : 0]);
+  await db.query(`UPDATE orders SET status = 'paid', holds_stock = false, receipt = coalesce($2, receipt), paid_at = now(), note = '' WHERE id = $1`, [order.id, receipt]);
+  await postMessage(db, { clientId: order.user_id, fromStaff: true, itemId: item.id, body: `Payment received for "${item.title}" (order ${order.ref}). ${order.delivery_mode === 'online' ? 'We will send it to you here in chat.' : 'We will arrange delivery with you here.'}` });
+  await db.query('DELETE FROM cart_items WHERE user_id = $1 AND item_id = $2', [order.user_id, order.item_id]);
+}
 
-const toReview = (orderId, note) => query(`UPDATE orders SET status = 'review', note = $2 WHERE id = $1 AND status IN ('pending','failed')`, [orderId, note]);
+const toReview = (orderId, note) => query(`UPDATE orders SET status = 'review', note = $2 WHERE (id = $1 OR (batch_ref IS NOT NULL AND batch_ref = (SELECT batch_ref FROM orders WHERE id = $1))) AND status IN ('pending','failed')`, [orderId, note]);
 
 // Callbacks are not signed by Safaricom, so one is treated as a hint and then verified by asking Safaricom.
 export async function handleCallback(ref, body) {
@@ -137,7 +196,8 @@ export async function handleCallback(ref, body) {
   }
   const meta = Object.fromEntries((cb.CallbackMetadata?.Item || []).map((i) => [i.Name, i.Value]));
   const receipt = /^[A-Z0-9]{8,15}$/.test(meta.MpesaReceiptNumber) ? meta.MpesaReceiptNumber : null;
-  const amountOk = Number(meta.Amount) === order.amount_kes;
+  const total = order.batch_ref ? (await one('SELECT sum(amount_kes)::int AS n FROM orders WHERE batch_ref = $1', [order.batch_ref])).n : order.amount_kes;
+  const amountOk = Number(meta.Amount) === total;
   if (check.state === 'success' && amountOk) return settlePaid(order.id, receipt);
   if (receipt) await query('UPDATE orders SET receipt = $2 WHERE id = $1 AND receipt IS NULL AND NOT EXISTS (SELECT 1 FROM orders WHERE receipt = $2)', [order.id, receipt]);
   if (check.state === 'unknown' && order.status === 'pending') return; // checker will ask again
@@ -148,8 +208,9 @@ export async function handleCallback(ref, body) {
 export async function reconcile({ minAgeSeconds = 30, giveUpMinutes = 15 } = {}) {
   const due = await many(
     `UPDATE orders SET checked_at = now() WHERE id IN (
-       SELECT id FROM orders WHERE status = 'pending' AND checked_at <= now() - make_interval(secs => $1)
-       ORDER BY checked_at LIMIT 10 FOR UPDATE SKIP LOCKED)
+       SELECT o2.id FROM orders o2 WHERE o2.status = 'pending' AND o2.checked_at <= now() - make_interval(secs => $1)
+          AND (o2.batch_ref IS NULL OR o2.id = (SELECT min(x.id) FROM orders x WHERE x.batch_ref = o2.batch_ref))
+       ORDER BY o2.checked_at LIMIT 10 FOR UPDATE SKIP LOCKED)
      RETURNING id, checkout_id, created_at <= now() - make_interval(mins => $2) AS old`, [minAgeSeconds, giveUpMinutes]);
   for (const o of due) {
     if (!o.checkout_id) {
@@ -166,17 +227,23 @@ export async function reconcile({ minAgeSeconds = 30, giveUpMinutes = 15 } = {})
 // For a "review" order where your statement shows money arrived but it cannot be confirmed automatically.
 export function markRefundDue(orderId) {
   return tx(async (db) => {
-    const order = await lockOrder(db, orderId);
-    if (order?.status !== 'review') return false;
-    await releaseHold(db, order);
-    await db.query(`UPDATE orders SET status = 'refund_due', note = 'Money received; refund the customer' WHERE id = $1`, [order.id]);
-    return true;
+    let changed = false;
+    for (const id of await groupIds(db, orderId)) {
+      const order = await lockOrder(db, id);
+      if (order?.status !== 'review') continue;
+      await releaseHold(db, order);
+      await db.query(`UPDATE orders SET status = 'refund_due', note = 'Money received; refund the customer' WHERE id = $1`, [order.id]);
+      changed = true;
+    }
+    return changed;
   });
 }
 
 export async function recheck(orderId) {
-  const o = await one('SELECT * FROM orders WHERE id = $1', [orderId]);
-  if (!o?.checkout_id || !['pending', 'review', 'failed'].includes(o.status)) throw new HttpError(409, 'Nothing to check for this order');
+  const me = await one('SELECT * FROM orders WHERE id = $1', [orderId]);
+  // In a group paid with one prompt, the first order carries the M-Pesa payment.
+  const o = me?.batch_ref ? await one('SELECT * FROM orders WHERE batch_ref = $1 ORDER BY id LIMIT 1', [me.batch_ref]) : me;
+  if (!o?.checkout_id || !['pending', 'review', 'failed'].includes(me.status)) throw new HttpError(409, 'Nothing to check for this order');
   const r = await stkQuery(o.checkout_id);
   if (r.state === 'success') await settlePaid(o.id);
   return r.state;

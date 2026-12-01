@@ -7,6 +7,12 @@ const ROLES = [['items', 'Items'], ['chats', 'Chats'], ['delivery', 'Delivery'],
 const can = (...roles) => session.user.role === 'owner' || !session.user.roles.length || roles.some((r) => session.user.roles.includes(r));
 const isOwner = () => session.user.role === 'owner';
 const nav = document.getElementById('nav');
+const who = document.getElementById('who');
+// On small screens the name and picture stay in the top row; the same link inside the menu is hidden there.
+const drawWho = () => {
+  who.hidden = !session.user;
+  if (session.user) who.replaceChildren(h('span', { class: 'who-name' }, session.user.name.split(' ')[0]), avatar(session.user.hasAvatar && session.user.id));
+};
 let live;
 let onLive = () => {};
 const banner = h('p', { class: 'safety mode', hidden: true }, 'View only mode: you can look at everything, but you cannot publish or change the live shop.');
@@ -334,6 +340,27 @@ function figures(r) {
   return h('dl', { class: 'figures' }, pairs.map(([name, value]) => h('div', {}, h('dt', {}, name === 'Reminders from you' && !isOwner() ? 'Reminders received' : name), h('dd', {}, String(value)))));
 }
 
+// A score out of 100 for ranking admins from best to worst. Only the parts that apply to an admin count, so
+// someone who only works on items is not marked down for having no chats, and the other way round.
+//   Answer speed   35: average time to answer a chat, against the 10 minute limit
+//   Chat reliability 25: chats answered in time, out of everything answered, passed on or overdue
+//   Work done      25: items added (3 points), edits (1), orders delivered (3), payment actions (2); 6 points a day is full marks
+//   Time online    15: time with the admin page open, 3 hours a day is full marks
+const score = (r, days) => {
+  const has = (role) => !r.roles.length || r.roles.includes(role);
+  const part = (weight, value) => (value === null ? null : { weight, value: Math.min(1, Math.max(0, value)) });
+  const handled = r.answered + r.missed + r.overdueNow;
+  const points = r.itemsAdded * 3 + r.itemsEdited + r.ordersDelivered * 3 + r.paymentActions * 2;
+  const parts = [
+    part(35, has('chats') && r.answered > 0 ? 1 - r.averageSeconds / 600 : null),
+    part(25, has('chats') && handled > 0 ? (r.answered - r.slow) / handled : null),
+    part(25, !r.viewOnly && (has('items') || has('delivery') || has('payments')) ? points / (6 * days) : null),
+    part(15, r.onlineSeconds / (3 * 3600 * days)),
+  ].filter(Boolean);
+  const weights = parts.reduce((n, p) => n + p.weight, 0);
+  return Math.round((100 * parts.reduce((n, p) => n + p.weight * p.value, 0)) / weights);
+};
+
 let periodChosen = 7;
 let timer;
 async function performance() {
@@ -351,7 +378,10 @@ async function performance() {
         await api('/api/admin/performance', { method: 'POST', body: { days: periodChosen } }); await draw();
       }, ''), data.published && act('Unpublish', async () => { await api('/api/admin/performance', { method: 'DELETE' }); await draw(); })),
       h('p'),
-      h('ul', { class: 'list' }, data.admins.map((r) => h('li', {}, h('div', { class: 'row' }, avatar(r.id), h('strong', { class: 'grow' }, r.name),
+      data.admins.length > 1 && h('p', { class: 'muted' }, 'Ranked from best to worst performing admin for this period.'),
+      h('details', {}, h('summary', {}, 'How the score is worked out'), h('p', { class: 'muted pre' }, 'Each admin gets a score out of 100.\nAnswer speed (35): how fast chats are answered, against the 10 minute limit.\nChat reliability (25): chats answered in time, out of chats answered, passed on or overdue.\nWork done (25): items added, edited, orders delivered and payment actions. Six points a day is full marks.\nTime online (15): time with the admin page open. Three hours a day is full marks.\nOnly the parts that fit an admin\'s roles count, so nobody is marked down for work they cannot do. Admins in view only mode are not scored on work done.')),
+      h('ul', { class: 'list' }, data.admins.map((r) => ({ r, score: score(r, periodChosen) })).sort((a, b) => b.score - a.score || b.r.answered - a.r.answered || a.r.name.localeCompare(b.r.name))
+        .map(({ r, score: points }, place) => h('li', {}, h('div', { class: 'row' }, h('strong', {}, `#${place + 1}`), avatar(r.id), h('strong', { class: 'grow' }, r.name), h('span', { class: 'tag' }, `Score ${points}/100`),
         h('span', { class: `tag ${r.online ? 'active' : ''}` }, r.online ? 'online' : r.lastSeen ? `last seen ${when(r.lastSeen)}` : 'offline'),
         h('span', { class: 'tag' }, r.roles.length ? r.roles.join(', ') : 'all roles'), r.viewOnly && h('span', { class: 'tag' }, 'view only')), figures(r)))),
       !data.admins.length && h('p', {}, 'There are no admins yet.')].filter(Boolean));
@@ -383,7 +413,8 @@ async function route() {
   const links = [can('items') && ['items', 'Items'], isOwner() && ['categories', 'Categories'], can('delivery', 'payments') && ['orders', 'Orders'], can('chats') && ['chats', 'Chats'],
     ...(isOwner() ? [['team', 'Admins'], ['performance', 'Performance'], ['activity', 'Activity']] : []), ['profile', 'Profile']].filter(Boolean);
   const name = asked || links[0][0];
-  nav.replaceChildren(...links.map(([r, t]) => h('a', { href: `#/${r}`, 'aria-current': r === name && 'page' }, t)));
+  nav.replaceChildren(...links.map(([r, t]) => h('a', { href: `#/${r}`, 'aria-current': r === name && 'page', class: r === 'profile' && 'profile-link' }, t)));
+  drawWho();
   try { await (Object.hasOwn(routes, name) ? routes[name] : routes[links[0][0]])(arg); }
   catch (e) {
     if (e.status === 401) return start();
@@ -397,6 +428,7 @@ async function start() {
   session.user = me.user && !me.setupRequired ? me.user : null;
   live?.close();
   document.querySelector('header .home').hidden = !session.user;
+  drawWho();
   await drawNotes();
   if (me.user && me.setupRequired) { nav.replaceChildren(); return setupTwoStep(); }
   if (session.user) {

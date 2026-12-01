@@ -1,6 +1,7 @@
 // The customer side. The part of the address after "#" chooses the page.
 import { h, api, session, money, when, form, field, act, avatar, footer, chatBox, codeField, foreign, SIGNS, ratesCredit, locationLinks } from './lib.js';
 import { startAssistant } from './assistant.js';
+import { openViewer } from './viewer.js';
 
 const view = document.getElementById('view');
 const nav = document.getElementById('nav');
@@ -27,13 +28,17 @@ async function refreshMe() {
     live.onopen = () => onLive();
   }
 }
+const who = document.getElementById('who');
 async function drawNav() {
   const link = (hash, text) => h('a', { href: hash, 'aria-current': location.hash.startsWith(hash) && 'page' }, text);
+  who.hidden = !session.user;
   if (!session.user) return nav.replaceChildren(link('#/login', 'Sign in'), link('#/register', 'Create account'));
+  // On small screens the name and picture stay in the top row; the same link inside the menu is hidden there.
+  who.replaceChildren(h('span', { class: 'who-name' }, session.user.name.split(' ')[0]), avatar(session.user.hasAvatar && session.user.id));
   const { unread } = await api('/api/chat/unread').catch(() => ({ unread: 0 }));
   const cart = await api('/api/cart').catch(() => []);
   nav.replaceChildren(link('#/cart', cart.length ? `Cart (${cart.length})` : 'Cart'), link('#/chat', unread ? `Chat (${unread})` : 'Chat'), link('#/orders', 'My orders'),
-    h('a', { href: '#/account', class: 'row' }, avatar(session.user.hasAvatar && session.user.id), session.user.name.split(' ')[0]));
+    h('a', { href: '#/account', class: 'row profile-link' }, avatar(session.user.hasAvatar && session.user.id), session.user.name.split(' ')[0]));
 }
 
 const card = (i) => h('a', { class: 'card', href: `#/item/${i.id}` },
@@ -108,12 +113,20 @@ async function item(id) {
   const main = h('img', { alt: data.title });
   const caption = h('p', { class: 'muted pre' });
   const thumbs = h('div', { class: data.soldOut ? 'thumbs soldout' : 'thumbs' });
+  let current = 0;
   const pick = (n) => {
     if (!data.images[n]) return;
+    current = n;
     main.src = data.images[n].url;
     caption.textContent = data.images[n].description;
     [...thumbs.children].forEach((b, i) => b.setAttribute('aria-pressed', String(i === n)));
   };
+  // Pressing the big picture opens every photo at full width, with swiping.
+  main.tabIndex = 0;
+  main.setAttribute('role', 'button');
+  main.setAttribute('aria-label', 'Open photos at full size');
+  main.addEventListener('click', () => openViewer(data.images, current));
+  main.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openViewer(data.images, current); } });
   thumbs.append(...data.images.map((im, n) => h('button', { type: 'button', 'aria-label': `Photo ${n + 1}`, onclick: () => pick(n) }, h('img', { src: im.url, alt: '', loading: 'lazy' }))));
 
   const online = data.deliveryMode === 'online';
@@ -204,16 +217,77 @@ function confirmDelivery(data, f) {
   });
 }
 
+const checkoutTitle = (items) => (items.length === 1 ? items[0].title : `${items.length} items`);
+
+// Pay for one cart item or several at once: one phone number and one M-Pesa prompt for everything chosen.
+function checkout(items) {
+  const total = items.reduce((sum, i) => sum + i.price, 0);
+  const physical = items.some((i) => i.mode !== 'online');
+  const box = h('dialog', { class: 'confirm', 'aria-labelledby': 'checkout-title' });
+  const close = () => { window.removeEventListener('hashchange', close); if (box.open) box.close(); box.remove(); };
+  const pay = form([
+    field('M-Pesa phone number', 'phone', { type: 'tel', required: true, placeholder: '0712 345 678', autocomplete: 'tel' }),
+    physical ? field('Delivery details', 'delivery', { tag: 'textarea', required: true, minlength: '3', maxlength: '300', placeholder: 'Town, street or pickup point' })
+      : h('p', { class: 'muted' }, 'These items are sent to you online, so no delivery details are needed.'),
+  ], `Pay ${money(total)}`, async (f) => {
+    let location = null;
+    if (physical) {
+      const answer = await confirmDelivery({ title: checkoutTitle(items), price: total }, f);
+      if (!answer) return; // they went back to change something
+      location = answer.location;
+    }
+    const body = { phone: f.phone, delivery: f.delivery || '', location };
+    const made = items.length === 1
+      ? await api('/api/orders', { method: 'POST', body: { itemId: items[0].id, expected: items[0].price, ...body } })
+      : await api('/api/orders/batch', { method: 'POST', body: { itemIds: items.map((i) => i.id), expected: total, ...body } });
+    close();
+    go(items.length === 1 ? `#/order/${made.ref}` : `#/order/${made.ref}/all`);
+  });
+  box.append(h('h2', { id: 'checkout-title' }, 'Pay with M-Pesa'),
+    h('ul', { class: 'list' }, items.map((i) => h('li', { class: 'row' }, h('span', { class: 'grow' }, i.title), h('span', { class: 'price' }, money(i.price))))),
+    h('p', { class: 'price' }, `Total: ${money(total)}`),
+    config.paymentsTestMode && h('p', { class: 'safety' }, 'M-Pesa is running in test mode. No real money is taken and nothing is delivered yet.'),
+    pay, h('div', { class: 'row actions' }, h('button', { type: 'button', class: 'ghost', onclick: close }, 'Cancel')));
+  box.addEventListener('cancel', (e) => { e.preventDefault(); close(); }); // the Escape key
+  window.addEventListener('hashchange', close);
+  document.body.append(box);
+  box.showModal();
+}
+
 async function cart() {
   const list = await api('/api/cart');
-  const total = list.filter((i) => i.available).reduce((sum, i) => sum + i.price, 0);
-  show(h('h1', {}, 'My cart'), list.length ? h('div', {}, h('ul', { class: 'list' }, list.map((i) => h('li', { class: 'row' },
-    i.image && h('img', { class: 'cart-pic', src: i.image, alt: '' }),
-    h('div', { class: 'grow' }, h('a', { href: `#/item/${i.id}` }, i.title), h('div', { class: 'price' }, money(i.price)),
-      !i.available && h('span', { class: 'tag' }, i.soldOut ? 'Out of stock' : 'No longer available')),
-    i.available && h('a', { class: 'button', href: `#/item/${i.id}` }, 'Buy'),
-    act('Remove', async () => { await api(`/api/cart/${i.id}`, { method: 'DELETE' }); await drawNav(); await route(); })))),
-  h('p', { class: 'price' }, `Total: ${money(total)}`), h('p', { class: 'muted' }, 'Items are paid for one at a time. Adding to the cart does not reserve them.'))
+  const buyable = list.filter((i) => i.available);
+  const picked = new Set();
+  const sum = (rows) => rows.reduce((n, i) => n + i.price, 0);
+  // The total is always at the bottom. Tick items to pay for only those; otherwise pay for everything at once.
+  const bar = h('div', { class: 'cart-bar' });
+  const drawBar = () => {
+    const chosen = buyable.filter((i) => picked.has(i.id));
+    bar.replaceChildren(
+      h('div', { class: 'row' }, h('strong', { class: 'grow price' }, `Total: ${money(sum(buyable))}`), h('span', { class: 'muted' }, `${buyable.length} ${buyable.length === 1 ? 'item' : 'items'}`)),
+      chosen.length > 0 && h('div', { class: 'muted' }, `Selected: ${money(sum(chosen))}`),
+      config.payments
+        ? h('div', { class: 'row' },
+          chosen.length > 0 && h('button', { type: 'button', onclick: () => checkout(chosen) },
+            chosen.length === 1 ? `Pay for this item: ${money(sum(chosen))}` : `Pay for selected (${chosen.length}): ${money(sum(chosen))}`),
+          (chosen.length === 0 || chosen.length < buyable.length) && h('button', { type: 'button', class: chosen.length ? 'ghost' : '', onclick: () => checkout(buyable) },
+            `Pay for everything: ${money(sum(buyable))}`))
+        : h('p', { class: 'safety' }, 'M-Pesa payments are not available yet. Send us a message in chat and we will help.'));
+  };
+  const rows = list.map((i) => {
+    const box = h('input', { type: 'checkbox', disabled: !i.available, 'aria-label': `Select ${i.title}`,
+      onchange: (e) => { if (e.target.checked) picked.add(i.id); else picked.delete(i.id); li.classList.toggle('picked', e.target.checked); drawBar(); } });
+    const li = h('li', { class: 'row cart-row', onclick: (e) => { if (i.available && !e.target.closest('a, button, input, label')) box.click(); } },
+      h('label', { class: 'pick' }, box),
+      h('div', { class: 'cart-pic' }, i.image && h('img', { src: i.image, alt: '' })),
+      h('div', { class: 'grow' }, h('a', { href: `#/item/${i.id}` }, i.title), h('div', { class: 'price' }, money(i.price)),
+        !i.available && h('span', { class: 'tag' }, i.soldOut ? 'Out of stock' : 'No longer available')),
+      act('Remove', async () => { await api(`/api/cart/${i.id}`, { method: 'DELETE' }); await drawNav(); await route(); }));
+    return li;
+  });
+  if (buyable.length) { drawBar(); document.documentElement.classList.add('has-bar'); }
+  show(h('h1', {}, 'My cart'), list.length ? h('div', {}, h('ul', { class: 'list' }, rows),
+    h('p', { class: 'muted' }, 'Tick an item to pay for just that one. Adding to the cart does not reserve items.'), buyable.length > 0 && bar)
     : h('p', {}, 'Your cart is empty. ', h('a', { href: '#/' }, 'Browse items')));
 }
 
@@ -221,19 +295,23 @@ const STATUS = { pending: 'Waiting for payment', paid: 'Paid', failed: 'Not paid
 const orderLine = (o) => [h('div', { class: 'row' }, h('strong', { class: 'grow' }, o.title), h('span', { class: `tag ${o.status}` }, STATUS[o.status])),
   h('div', { class: 'muted' }, `${o.ref} · ${money(o.amount)} · ${when(o.createdAt)}${o.receipt ? ` · M-Pesa ${o.receipt}` : ''}${o.fulfilledAt ? ' · Delivered' : ''}`)];
 
-async function order(ref) {
+const groupLines = (o) => [h('div', { class: 'muted' }, `${o.ref} · ${money(o.amount)} · ${when(o.createdAt)}${o.receipt ? ` · M-Pesa ${o.receipt}` : ''}`),
+  h('ul', { class: 'list' }, o.items.map((i) => h('li', { class: 'row' }, h('span', { class: 'grow' }, i.title), h('span', { class: `tag ${i.status}` }, STATUS[i.status]), h('span', {}, money(i.amount)))))];
+
+async function order(ref, extra) {
+  const group = extra === 'all'; // one payment that covered several items
   const mine = page;
   const box = h('div', { class: 'panel narrow' });
   show(box);
   for (let tries = 0; mine === page; tries += 1) {
-    const o = await api(`/api/orders/${encodeURIComponent(ref)}`);
+    const o = await api(`/api/orders/${encodeURIComponent(ref)}${group ? '?group=1' : ''}`);
     if (mine !== page) return;
-    box.replaceChildren(...[h('h1', {}, STATUS[o.status]), ...orderLine(o).flat(),
+    box.replaceChildren(...[h('h1', {}, STATUS[o.status]), ...(group ? groupLines(o) : orderLine(o).flat()),
       o.delivery && h('p', { class: 'pre' }, `Deliver to: ${o.delivery}`), o.lat !== null && locationLinks(o.lat, o.lon),
       h('p', {}, o.status === 'pending' ? 'Check your phone and enter your M-Pesa PIN. This page will update on its own.'
         : o.status === 'paid' ? (o.mode === 'online' ? 'Thank you. We will send it to you in chat.' : 'Thank you. We will arrange delivery with you in chat.')
           : o.status === 'failed' ? 'The payment did not go through. If money left your M-Pesa account, please message us in chat.' : 'An admin will message you in chat.'),
-      h('div', { class: 'row' }, h('a', { class: 'button', href: '#/chat' }, 'Open chat'), h('a', { class: 'button ghost', href: `#/item/${o.itemId}` }, 'Back to item'))].filter(Boolean));
+      h('div', { class: 'row' }, h('a', { class: 'button', href: '#/chat' }, 'Open chat'), group ? h('a', { class: 'button ghost', href: '#/orders' }, 'My orders') : h('a', { class: 'button ghost', href: `#/item/${o.itemId}` }, 'Back to item'))].filter(Boolean));
     if (o.status !== 'pending' || tries > 100) return;
     await new Promise((r) => setTimeout(r, 3000));
   }
@@ -332,10 +410,11 @@ const routes = { '': home, item, order, orders, cart, chat, account, login, regi
 async function route() {
   page += 1;
   onLive = () => {};
-  const [, name = '', arg] = location.hash.split('/');
+  document.documentElement.classList.remove('has-bar'); // only the cart has a bar at the bottom
+  const [, name = '', arg, extra] = location.hash.split('/');
   const needsUser = ['order', 'orders', 'cart', 'chat', 'account'].includes(name);
   if (needsUser && !session.user) return go('#/login');
-  try { await (Object.hasOwn(routes, name) ? routes[name] : home)(arg); }
+  try { await (Object.hasOwn(routes, name) ? routes[name] : home)(arg, extra); }
   catch (e) { show(h('div', { class: 'panel narrow' }, h('p', {}, e.message), h('a', { href: '#/' }, 'Back to the shop'))); }
   window.scrollTo(0, 0);
   drawNav();
