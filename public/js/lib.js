@@ -122,6 +122,19 @@ export function footer(config) {
     h('a', { href: '/privacy.html' }, 'Privacy'));
 }
 
+// A delivery location: a link that opens it in Google Maps, and a button that shares or copies that link.
+export const mapUrl = (lat, lon) => `https://www.google.com/maps/search/?api=1&query=${Number(lat)},${Number(lon)}`;
+export function locationLinks(lat, lon) {
+  const url = mapUrl(lat, lon);
+  const said = h('span', { class: 'muted', 'aria-live': 'polite' });
+  return h('div', { class: 'row' }, h('a', { class: 'button ghost', href: url, target: '_blank', rel: 'noopener noreferrer' }, 'Open location'),
+    act('Share location', async () => {
+      if (navigator.share) { await navigator.share({ title: 'Delivery location', url }).catch(() => {}); return; }
+      await navigator.clipboard.writeText(url);
+      said.textContent = 'Link copied';
+    }), said);
+}
+
 export function chatBox(messages, mineIsStaff) {
   const box = h('div', { class: 'chat', 'aria-live': 'polite' });
   let last = 0;

@@ -7,6 +7,7 @@ import { securityHeaders, sameOrigin, floodGuard, accessLog } from './security/h
 import { accounts } from './routes/accounts.js';
 import { shop, mpesaCallback } from './routes/shop.js';
 import { admin } from './routes/admin.js';
+import { assistant } from './routes/assistant.js';
 
 export function createApp() {
   const app = express();
@@ -27,7 +28,7 @@ export function createApp() {
     if (req.path.startsWith('/api/')) res.set('Cache-Control', 'no-store');
     next();
   });
-  app.use(accounts, shop, admin);
+  app.use(accounts, shop, assistant, admin);
 
   app.use((req, res) => res.status(404).json({ error: 'Not found' }));
   // Errors: say what the visitor needs to know; keep internal details in the server log only.

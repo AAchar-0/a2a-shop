@@ -70,8 +70,11 @@ label{display:block;font-weight:600;margin:.7rem 0 .25rem}
 .card{border:1px solid var(--line);border-radius:16px;overflow:hidden;text-decoration:none;color:var(--ink);background:var(--surface)}
 .card:hover{border-color:var(--accent)}
 .card .body{padding:.6rem .75rem}
-.photo{position:relative;aspect-ratio:1;background:var(--line);overflow:hidden}
-.photo img{width:100%;height:100%;object-fit:cover}
+/* Picture boxes take the shape of their picture, so nothing is left empty above or below it. */
+.photo{position:relative;background:var(--line);overflow:hidden}
+.photo img{width:100%;height:auto}
+.photo:empty{aspect-ratio:4/3}
+.grid{align-items:start}
 .sold::after{content:"OUT OF STOCK";position:absolute;inset:0;display:grid;place-items:center;text-align:center;color:#fff;font-weight:800;letter-spacing:.08em;background:rgba(0,0,0,.35);text-shadow:0 1px 4px #000}
 .price{font-weight:800}
 .currency{width:2.25rem;height:2.25rem;padding:0;border-radius:50%;background:transparent;border-color:var(--line);color:var(--ink)}
@@ -88,17 +91,18 @@ label{display:block;font-weight:600;margin:.7rem 0 .25rem}
 
 /* Codes: one rounded square per character, with an invisible input over them. */
 .code{position:relative;display:flex;gap:.35rem;justify-content:center;margin:.3rem 0}
-.square{flex:1 1 0;max-width:3rem;aspect-ratio:1;display:grid;place-items:center;border:2px solid var(--line);border-radius:10px;background:var(--bg);font-weight:800;font-size:clamp(.9rem,3.5vw,1.3rem)}
-.code:focus-within .square.next{border-color:var(--link);box-shadow:0 0 0 2px var(--accent)}
+.square{flex:1 1 0;max-width:3rem;aspect-ratio:1;display:grid;place-items:center;border:1px solid var(--line);border-radius:10px;background:var(--bg);font-weight:800;font-size:clamp(.9rem,3.5vw,1.3rem)}
+.code:focus-within .square.next{border-color:var(--link)}
 .code input{position:absolute;inset:0;height:100%;opacity:0;font-size:16px;cursor:text}
 .two{display:grid;gap:1.5rem;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr)}
 @media(max-width:760px){.two{grid-template-columns:1fr}}
-.big{border-radius:16px;aspect-ratio:1}
-.big img{object-fit:contain}
+.big{border-radius:16px;width:fit-content;max-width:100%;margin-inline:auto}
+.big img{width:auto;max-width:100%;max-height:75vh}
+.big:empty{width:100%}
 .thumbs{display:flex;gap:.4rem;flex-wrap:wrap;margin-top:.5rem}
-.thumbs button{padding:0;width:68px;height:68px;border-radius:10px;overflow:hidden;border:2px solid var(--line);background:none}
+.thumbs button{padding:0;height:68px;border-radius:10px;overflow:hidden;border:2px solid var(--line);background:none}
 .thumbs button[aria-pressed="true"]{border-color:var(--second)}
-.thumbs img{width:100%;height:100%;object-fit:cover}
+.thumbs img{height:100%;width:auto;max-width:150px;object-fit:cover}
 .pre{white-space:pre-wrap;overflow-wrap:anywhere}
 .list{list-style:none;padding:0;margin:0;display:grid;gap:.6rem}
 .list>li{border:1px solid var(--line);border-radius:12px;padding:.7rem .9rem;background:var(--surface);overflow-wrap:anywhere}
@@ -139,3 +143,35 @@ html.scroll-dragging{user-select:none;cursor:grabbing}
 html.scroll-dragging .scroll-thumb{cursor:grabbing}
 /* Keep page content clear of the handle on narrower desktop windows. */
 @media(max-width:1260px){html.custom-scroll main{padding-right:calc(1rem + 44px)}}
+
+/* "Confirm delivery details" pop-up. */
+.confirm{width:min(26rem,calc(100% - 2rem));max-height:90vh;border:1px solid var(--line);border-radius:18px;padding:1.2rem;background:var(--bg);color:var(--ink)}
+.confirm::backdrop{background:rgba(0,0,0,.5)}
+.confirm h2{margin-top:0}
+.confirm p{margin:.35rem 0;overflow-wrap:anywhere}
+.map iframe{width:100%;height:200px;border:1px solid var(--line);border-radius:12px;margin:.4rem 0}
+.cart-pic{width:64px;height:64px;object-fit:cover;border-radius:8px}
+
+/* The assistant: a cat button in the bottom corner. */
+.assistant{position:fixed;right:1rem;bottom:1rem;z-index:15;display:flex;flex-direction:column;align-items:flex-end;gap:.5rem;pointer-events:none}
+html.custom-scroll .assistant{right:56px}
+html.custom-scroll .assistant-panel{width:min(22rem,calc(100vw - 5rem))}
+.assistant>*{pointer-events:auto}
+.assistant [hidden]{display:none}
+.assistant-cat{width:3.6rem;height:3.6rem;padding:.2rem;border-radius:50%;background:var(--bg);border:1px solid var(--line)}
+.assistant-cat img{width:100%;height:100%}
+.assistant-bubble{max-width:15rem;font-size:.9rem;background:var(--surface);color:var(--ink);border:1px solid var(--line);border-radius:14px 14px 4px 14px;text-align:left}
+.assistant-panel{width:min(22rem,calc(100vw - 2rem));background:var(--surface);border:1px solid var(--line);border-radius:18px;padding:.8rem}
+.assistant-panel[hidden]{display:none}
+.assistant-panel .chat{max-height:40vh}
+.assistant-panel p{margin:.4rem 0}
+footer{padding-bottom:5.5rem}
+
+/* Admin roles and performance. */
+.roles{display:flex;gap:.8rem;flex-wrap:wrap;align-items:center;margin-top:.5rem}
+.roles label{display:flex;gap:.3rem;align-items:center;margin:0;font-weight:500}
+.roles input{width:auto}
+.figures{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:.5rem;margin:.5rem 0 0}
+.figures div{border:1px solid var(--line);border-radius:10px;padding:.35rem .6rem;background:var(--bg)}
+.figures dt{font-size:.8rem;color:var(--muted)}
+.figures dd{margin:0;font-weight:800}

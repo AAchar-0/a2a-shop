@@ -1,7 +1,7 @@
 // Everything on the admin side. Each route states who may use it: "staff" or "owner".
 import express, { Router } from 'express';
 import { query, one, many, tx } from '../db.js';
-import { staff, owner, audit } from '../auth.js';
+import { staff, owner, audit, needs, can, checkRole, ROLES } from '../auth.js';
 import { limit } from '../security/http.js';
 import * as v from '../security/validate.js';
 import { productImages } from '../images.js';
@@ -9,11 +9,13 @@ import { closeOrder, recheck, markRefundDue, postMessage } from '../orders.js';
 import { openStream, publish } from '../events.js';
 import { imageUrl, threadMessages, afterParam } from './shop.js';
 import { getRates } from '../rates.js';
-import { ONLINE_ADMIN, beat, shareOut } from '../turns.js';
+import { ONLINE_ADMIN, beat, shareOut, recordMissed } from '../turns.js';
+import { performance } from '../performance.js';
 
 export const admin = Router();
 const upload = express.raw({ type: ['image/jpeg', 'image/png', 'image/webp'], limit: '8mb' });
 const MAX_PHOTOS = 10;
+const NO_PHOTO = 'Add at least one photo before publishing';
 const changed = () => new v.HttpError(409, 'Another admin changed this just now. Reload and try again.');
 const HELD = 'You cannot publish: you are on view only mode. Your changes are saved and can be published once the main admin gives you publishing mode.';
 const PHOTOS_HELD = 'You are on view only mode. You can only change photos on items you created that are not published yet.';
@@ -21,14 +23,14 @@ const PHOTOS_HELD = 'You are on view only mode. You can only change photos on it
 const mayEditPhotos = (user, item) => !user.view_only || (item.status === 'draft' && String(item.created_by) === String(user.id));
 
 // ---------- categories ----------
-admin.post('/api/admin/categories', staff, async (req, res) => {
+admin.post('/api/admin/categories', owner, async (req, res) => {
   const name = v.str(req.body.name, 'Category name', { min: 2, max: 40 });
   const row = await one('INSERT INTO categories (name) VALUES ($1) ON CONFLICT DO NOTHING RETURNING id', [name]);
   if (!row) throw new v.HttpError(409, 'That category already exists');
   await audit(req, 'category.created', name);
   res.status(201).json(row);
 });
-admin.delete('/api/admin/categories/:id', staff, async (req, res) => {
+admin.delete('/api/admin/categories/:id', owner, async (req, res) => {
   const categoryId = v.id(req.params.id);
   const done = await query('DELETE FROM categories c WHERE id = $1 AND NOT EXISTS (SELECT 1 FROM items WHERE category_id = c.id)', [categoryId]);
   if (!done.rowCount) throw new v.HttpError(409, 'Only an empty category can be deleted');
@@ -51,6 +53,7 @@ function itemInput(b) {
     status: ['draft', 'published'].includes(b.status) ? b.status : 'draft',
     actionUrl,
     actionLabel: actionUrl ? actionLabel : '',
+    deliveryMode: b.deliveryMode === 'online' ? 'online' : 'physical',
   };
 }
 // The price can be given in shillings, US dollars or pounds. M-Pesa is always charged in shillings.
@@ -69,18 +72,18 @@ const ensureCategory = async (categoryId) => {
   if (!(await one('SELECT 1 FROM categories WHERE id = $1', [categoryId]))) throw new v.HttpError(400, 'Choose a category');
 };
 
-admin.get('/api/admin/items', staff, async (req, res) => {
+admin.get('/api/admin/items', needs('items'), async (req, res) => {
   const before = req.query.before ? v.id(req.query.before) : Number.MAX_SAFE_INTEGER;
   const q = v.str(req.query.q, 'Search', { max: 80 });
   res.json(await many(
-    `SELECT i.id, i.title, i.price_kes AS price, i.price_currency AS currency, i.price_amount::float AS amount, i.stock, i.reserved, i.status, c.name AS category, (i.pending IS NOT NULL) AS waiting,
+    `SELECT i.id, i.title, i.price_kes AS price, i.price_currency AS currency, i.price_amount::float AS amount, i.stock, i.reserved, i.status, c.name AS category, (i.pending IS NOT NULL) AS waiting, i.delivery_mode AS "deliveryMode",
             (SELECT count(*)::int FROM item_images WHERE item_id = i.id) AS photos
        FROM items i JOIN categories c ON c.id = i.category_id
       WHERE i.id < $1 AND ($2 = '' OR position(lower($2) in lower(i.title)) > 0) ORDER BY i.id DESC LIMIT 50`, [before, q]));
 });
-admin.get('/api/admin/items/:id', staff, async (req, res) => {
+admin.get('/api/admin/items/:id', needs('items'), async (req, res) => {
   const itemId = v.id(req.params.id);
-  const item = await one(`SELECT id, category_id AS "categoryId", title, description, keywords, action_label AS "actionLabel", action_url AS "actionUrl", price_kes AS price, price_currency AS currency, price_amount::float AS amount, stock, reserved, status, version, pending FROM items WHERE id = $1`, [itemId]);
+  const item = await one(`SELECT id, category_id AS "categoryId", title, description, keywords, action_label AS "actionLabel", action_url AS "actionUrl", price_kes AS price, price_currency AS currency, price_amount::float AS amount, stock, reserved, status, version, pending, delivery_mode AS "deliveryMode" FROM items WHERE id = $1`, [itemId]);
   if (!item) throw new v.HttpError(404, 'Item not found');
   const images = await many('SELECT id, description FROM item_images WHERE item_id = $1 ORDER BY id', [itemId]);
   // Saved but unpublished changes are shown in the form. A quantity saved earlier is ignored if the real
@@ -93,21 +96,23 @@ admin.get('/api/admin/items/:id', staff, async (req, res) => {
   item.images = images.map((i) => ({ id: i.id, description: i.description, url: imageUrl(i.id, 'thumb') }));
   res.json(item);
 });
-admin.post('/api/admin/items', staff, async (req, res) => {
+admin.post('/api/admin/items', needs('items'), async (req, res) => {
   const i = { ...itemInput(req.body), ...await priceInput(req.body) };
   await ensureCategory(i.categoryId);
   const held = req.user.view_only && i.status === 'published';
+  // A new item has no photos yet, so it is saved as a draft first and published once one is added.
+  if (!req.user.view_only && i.status === 'published') throw new v.HttpError(400, NO_PHOTO);
   if (req.user.view_only) i.status = 'draft';
   const row = await one(
-    `INSERT INTO items (category_id, title, description, keywords, price_kes, stock, status, created_by, sold_out_at, action_label, action_url, price_currency, price_amount)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8, CASE WHEN $6::int = 0 THEN now() END, $9, $10, $11, $12) RETURNING id, version`,
-    [i.categoryId, i.title, i.description, i.keywords, i.price, i.stock, i.status, req.user.id, i.actionLabel, i.actionUrl, i.currency, i.amount]);
+    `INSERT INTO items (category_id, title, description, keywords, price_kes, stock, status, created_by, sold_out_at, action_label, action_url, price_currency, price_amount, delivery_mode)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8, CASE WHEN $6::int = 0 THEN now() END, $9, $10, $11, $12, $13) RETURNING id, version`,
+    [i.categoryId, i.title, i.description, i.keywords, i.price, i.stock, i.status, req.user.id, i.actionLabel, i.actionUrl, i.currency, i.amount, i.deliveryMode]);
   // Remember that they wanted it published, so the next person who may publish sees that.
   if (held) await query('UPDATE items SET pending = $2 WHERE id = $1', [row.id, { ...i, status: 'published', stockWas: i.stock, by: req.user.name }]);
   await audit(req, 'item.created', row.id);
   res.status(201).json(held ? { ...row, held: HELD } : row);
 });
-admin.put('/api/admin/items/:id', staff, async (req, res) => {
+admin.put('/api/admin/items/:id', needs('items'), async (req, res) => {
   const itemId = v.id(req.params.id);
   const i = { ...itemInput(req.body), ...await priceInput(req.body) };
   const version = v.int(req.body.version, 'version', 1, 1e9);
@@ -125,27 +130,28 @@ admin.put('/api/admin/items/:id', staff, async (req, res) => {
       return res.json({ ...row, held: i.status === 'published' ? HELD : 'You are on view only mode. Your changes are saved but have not changed the shop.' });
     }
   }
+  if (i.status === 'published' && !(await one('SELECT 1 FROM item_images WHERE item_id = $1 LIMIT 1', [itemId]))) throw new v.HttpError(400, NO_PHOTO);
   // Admins cannot mark anything "sold": only a confirmed M-Pesa payment starts the sold-out countdown.
   // Setting quantity to 0 by hand therefore hides the item as a draft instead.
   const row = await one(
     `UPDATE items SET category_id=$3, title=$4, description=$5, keywords=$6, price_kes=$7, stock=$8,
             status = CASE WHEN $8::int = 0 AND sold_out_at IS NULL THEN 'draft' ELSE $9 END,
             sold_out_at = CASE WHEN $8::int > 0 THEN NULL ELSE sold_out_at END, version = version + 1,
-            action_label=$10, action_url=$11, price_currency=$13, price_amount=$14, pending = NULL
+            action_label=$10, action_url=$11, price_currency=$13, price_amount=$14, delivery_mode=$15, pending = NULL
       WHERE id=$1 AND version=$2 AND reserved <= $8 AND (NOT $12 OR status = 'draft') RETURNING version`,
-    [itemId, version, i.categoryId, i.title, i.description, i.keywords, i.price, i.stock, i.status, i.actionLabel, i.actionUrl, req.user.view_only, i.currency, i.amount]);
+    [itemId, version, i.categoryId, i.title, i.description, i.keywords, i.price, i.stock, i.status, i.actionLabel, i.actionUrl, req.user.view_only, i.currency, i.amount, i.deliveryMode]);
   if (!row) throw changed();
   await audit(req, 'item.updated', itemId);
   res.json(row);
 });
 // Throw away changes that were saved but not published.
-admin.delete('/api/admin/items/:id/pending', staff, async (req, res) => {
+admin.delete('/api/admin/items/:id/pending', needs('items'), async (req, res) => {
   const itemId = v.id(req.params.id);
   await query('UPDATE items SET pending = NULL, version = version + 1 WHERE id = $1 AND pending IS NOT NULL', [itemId]);
   await audit(req, 'item.changes_discarded', itemId);
   res.sendStatus(204);
 });
-admin.delete('/api/admin/items/:id', staff, async (req, res) => {
+admin.delete('/api/admin/items/:id', needs('items'), async (req, res) => {
   const itemId = v.id(req.params.id);
   // Soft delete keeps the history of past orders intact.
   const done = await query(`UPDATE items SET status = 'removed', version = version + 1 WHERE id = $1 AND reserved = 0`, [itemId]);
@@ -154,7 +160,7 @@ admin.delete('/api/admin/items/:id', staff, async (req, res) => {
   res.sendStatus(204);
 });
 
-admin.post('/api/admin/items/:id/images', staff, limit('upload', 200, 3600), upload, async (req, res) => {
+admin.post('/api/admin/items/:id/images', needs('items'), limit('upload', 200, 3600), upload, async (req, res) => {
   const itemId = v.id(req.params.id);
   const description = v.str(req.query.description, 'Photo description', { max: 300 }); // optional
   const pictures = await productImages(req.body);
@@ -180,36 +186,41 @@ async function changePhoto(user, imageId, work) {
     await work(db);
   });
 }
-admin.patch('/api/admin/images/:id', staff, async (req, res) => {
+admin.patch('/api/admin/images/:id', needs('items'), async (req, res) => {
   const imageId = v.id(req.params.id);
   const description = v.str(req.body.description, 'Photo description', { max: 300 });
   await changePhoto(req.user, imageId, (db) => db.query('UPDATE item_images SET description = $2 WHERE id = $1', [imageId, description]));
   res.sendStatus(204);
 });
-admin.delete('/api/admin/images/:id', staff, async (req, res) => {
+admin.delete('/api/admin/images/:id', needs('items'), async (req, res) => {
   const imageId = v.id(req.params.id);
-  await changePhoto(req.user, imageId, (db) => db.query('DELETE FROM item_images WHERE id = $1', [imageId]));
+  await changePhoto(req.user, imageId, async (db) => {
+    const { rows: [c] } = await db.query('SELECT count(*)::int AS n FROM item_images WHERE item_id = (SELECT item_id FROM item_images WHERE id = $1)', [imageId]);
+    if (c.n <= 1) throw new v.HttpError(409, 'An item needs at least one photo. Add the new one first, then delete this one.');
+    await db.query('DELETE FROM item_images WHERE id = $1', [imageId]);
+  });
   await audit(req, 'item.photo_removed', imageId);
   res.sendStatus(204);
 });
 
 // ---------- orders ----------
-admin.get('/api/admin/orders', staff, async (req, res) => {
+admin.get('/api/admin/orders', needs('delivery', 'payments'), async (req, res) => {
   const before = req.query.before ? v.id(req.query.before) : Number.MAX_SAFE_INTEGER;
   // open=1 lists everything still needing action, however old.
   const filter = req.query.open ? `(o.status IN ('review','refund_due') OR (o.status = 'paid' AND o.fulfilled_at IS NULL))` : 'true';
   const rows = await many(
     `SELECT o.id, o.ref, o.status, o.amount_kes AS amount, o.phone, o.delivery, o.receipt, o.note, o.created_at AS "createdAt",
-            o.fulfilled_at AS "fulfilledAt", i.title, u.name AS customer, u.id AS "clientId"
+            o.fulfilled_at AS "fulfilledAt", o.delivery_mode AS mode, o.lat, o.lon, i.title, u.name AS customer, u.id AS "clientId"
        FROM orders o JOIN items i ON i.id = o.item_id JOIN users u ON u.id = o.user_id
       WHERE o.id < $1 AND ${filter} ORDER BY o.id DESC LIMIT ${req.query.open ? 500 : 50}`, [before]);
   // View only admins see what was sold, never who bought it. The details are removed here, on the server.
-  res.json(req.user.view_only ? rows.map(({ phone, delivery, receipt, note, customer, clientId, ...rest }) => rest) : rows);
+  res.json(req.user.view_only ? rows.map(({ phone, delivery, receipt, note, customer, clientId, lat, lon, ...rest }) => rest) : rows);
 });
 // Note what is missing: there is no "mark as paid" button. A sale happens only through the app.
-admin.post('/api/admin/orders/:id/:action', staff, limit('order-action', 60, 600), async (req, res) => {
+admin.post('/api/admin/orders/:id/:action', needs('delivery', 'payments'), limit('order-action', 60, 600), async (req, res) => {
   const orderId = v.id(req.params.id);
   const { action } = req.params;
+  checkRole(req.user, action === 'fulfil' ? 'delivery' : 'payments');
   let result = 'done';
   if (action === 'recheck') result = await recheck(orderId);
   else if (action === 'release') {
@@ -231,7 +242,7 @@ const customerPrivacy = (req, res, next) => {
   if (req.user.view_only) throw new v.HttpError(403, 'Customer chats are private. They are hidden in view only mode.');
   next();
 };
-admin.get('/api/admin/threads', staff, customerPrivacy, async (req, res) => {
+admin.get('/api/admin/threads', needs('chats'), customerPrivacy, async (req, res) => {
   res.json(await many(
     `SELECT t.client_id AS "clientId", u.name, m.body AS last, m.created_at AS at, (t.last_id > t.staff_read_id AND NOT m.from_staff) AS unread,
             t.needs_reply AS "needsReply", who.name AS assignee
@@ -250,17 +261,17 @@ async function turnOf(db, clientId, user) {
     canReply: user.role !== 'owner' && (mine || !t?.online),
   };
 }
-admin.get('/api/admin/threads/:id/turn', staff, customerPrivacy, async (req, res) => {
+admin.get('/api/admin/threads/:id/turn', needs('chats'), customerPrivacy, async (req, res) => {
   res.json(await turnOf({ query }, v.id(req.params.id), req.user));
 });
-admin.get('/api/admin/threads/:id', staff, customerPrivacy, async (req, res) => {
+admin.get('/api/admin/threads/:id', needs('chats'), customerPrivacy, async (req, res) => {
   const clientId = v.id(req.params.id);
   const messages = await threadMessages(clientId, afterParam(req.query.after));
   // Only the admin whose turn it is clears the "new" mark: others looking changes nothing.
   if (messages.length) await query('UPDATE threads SET staff_read_id = greatest(staff_read_id, $2) WHERE client_id = $1 AND assigned_to = $3', [clientId, messages.at(-1).id, req.user.id]);
   res.json(messages);
 });
-admin.post('/api/admin/threads/:id', staff, limit('staff-chat', 60, 60), async (req, res) => {
+admin.post('/api/admin/threads/:id', needs('chats'), limit('staff-chat', 60, 60), async (req, res) => {
   const clientId = v.id(req.params.id);
   if (req.user.role === 'owner') throw new v.HttpError(403, 'You are supervising this chat. Only admins reply to customers.');
   if (!(await one(`SELECT 1 FROM users WHERE id = $1 AND kind = 'client'`, [clientId]))) throw new v.HttpError(404, 'Customer not found');
@@ -270,6 +281,12 @@ admin.post('/api/admin/threads/:id', staff, limit('staff-chat', 60, 60), async (
     await db.query('SELECT 1 FROM threads WHERE client_id = $1 FOR UPDATE', [clientId]);
     const turn = await turnOf(db, clientId, req.user);
     if (!turn.canReply) throw new v.HttpError(403, `It is ${turn.assignee}'s turn to answer this chat.`);
+    const { rows: [t] } = await db.query('SELECT assigned_to, waiting_since FROM threads WHERE client_id = $1', [clientId]);
+    if (t.waiting_since) {
+      if (t.assigned_to && t.assigned_to !== req.user.id) await recordMissed(db, clientId);
+      await db.query(`INSERT INTO chat_events (admin_id, client_id, kind, seconds)
+        SELECT $2, client_id, 'answered', greatest(0, extract(epoch FROM now() - waiting_since))::int FROM threads WHERE client_id = $1`, [clientId, req.user.id]);
+    }
     await db.query('UPDATE threads SET assigned_to = $2 WHERE client_id = $1', [clientId, req.user.id]);
     await postMessage(db, { clientId, senderId: req.user.id, fromStaff: true, body });
   });
@@ -282,18 +299,18 @@ admin.post('/api/admin/threads/:id/remind', owner, limit('remind', 30, 600), asy
   const sent = await one(
     `INSERT INTO staff_notes (to_user, client_id, body)
      SELECT t.assigned_to, t.client_id, $2 FROM threads t JOIN users u ON u.id = t.assigned_to
-      WHERE t.client_id = $1 AND u.status = 'active' AND NOT u.view_only RETURNING id`, [clientId, body]);
+      WHERE t.client_id = $1 AND u.status = 'active' AND NOT u.view_only AND (cardinality(u.roles) = 0 OR 'chats' = ANY(u.roles)) RETURNING id`, [clientId, body]);
   if (!sent) throw new v.HttpError(409, 'No admin has this chat yet. It is given out when an admin comes online.');
   await audit(req, 'chat.reminder_sent', clientId);
   await publish({ type: 'message', clientId });
   res.sendStatus(201);
 });
 admin.get('/api/admin/notes', staff, async (req, res) => {
-  res.json(req.user.view_only ? [] : await many(
+  res.json(req.user.view_only || !can(req.user, 'chats') ? [] : await many(
     `SELECT n.id, n.body, n.client_id AS "clientId", u.name AS customer, n.created_at AS at
        FROM staff_notes n JOIN users u ON u.id = n.client_id WHERE n.to_user = $1 AND n.read_at IS NULL ORDER BY n.id LIMIT 20`, [req.user.id]));
 });
-admin.post('/api/admin/notes/:id/read', staff, async (req, res) => {
+admin.post('/api/admin/notes/:id/read', needs('chats'), async (req, res) => {
   await query('UPDATE staff_notes SET read_at = now() WHERE id = $1 AND to_user = $2', [v.id(req.params.id), req.user.id]);
   res.sendStatus(204);
 });
@@ -306,8 +323,50 @@ admin.get('/api/admin/events', staff, async (req, res) => {
 
 // ---------- main admin only ----------
 admin.get('/api/admin/staff', owner, async (req, res) => {
-  res.json(await many(`SELECT id, name, email, role, status, view_only AS "viewOnly", totp_enabled AS "twoStep", (email_verified_at IS NOT NULL) AS confirmed, created_at AS "createdAt" FROM users WHERE kind = 'staff' ORDER BY id LIMIT 500`));
+  res.json(await many(`SELECT id, name, email, role, status, view_only AS "viewOnly", roles, totp_enabled AS "twoStep", (email_verified_at IS NOT NULL) AS confirmed, created_at AS "createdAt" FROM users WHERE kind = 'staff' ORDER BY id LIMIT 500`));
 });
+// Which parts of the shop an admin works on. Nothing ticked means all of them.
+admin.put('/api/admin/staff/:id/roles', owner, async (req, res) => {
+  const userId = v.id(req.params.id);
+  const given = req.body.roles;
+  if (!Array.isArray(given) || given.some((r) => !ROLES.includes(r))) throw new v.HttpError(400, 'Unknown role');
+  const roles = ROLES.filter((r) => given.includes(r));
+  await tx(async (db) => {
+    const done = await db.query(`UPDATE users SET roles = $2 WHERE id = $1 AND kind = 'staff' AND role = 'admin' AND status <> 'removed'`, [userId, roles]);
+    if (!done.rowCount) throw changed();
+    // Without the chats role, their chats go to someone else.
+    if (roles.length && !roles.includes('chats')) await db.query('UPDATE threads SET assigned_to = NULL WHERE assigned_to = $1', [userId]);
+  });
+  await audit(req, 'admin.roles', `${userId}: ${roles.join(', ') || 'all'}`);
+  await shareOut();
+  res.sendStatus(204);
+});
+
+// ---------- performance: main admin only, until published ----------
+const periodDays = (value) => ([1, 7, 30].includes(Number(value)) ? Number(value) : 7);
+admin.get('/api/admin/performance', owner, async (req, res) => {
+  const days = periodDays(req.query.days);
+  const latest = await one('SELECT days, published_at AS "publishedAt" FROM performance_reports ORDER BY id DESC LIMIT 1');
+  res.json({ days, admins: await performance(days), published: latest || null });
+});
+admin.post('/api/admin/performance', owner, async (req, res) => {
+  const days = periodDays(req.body.days);
+  await query('INSERT INTO performance_reports (days, data) VALUES ($1, $2)', [days, JSON.stringify(await performance(days))]);
+  await audit(req, 'performance.published', `${days} days`);
+  res.sendStatus(201);
+});
+admin.delete('/api/admin/performance', owner, async (req, res) => {
+  await query('DELETE FROM performance_reports');
+  await audit(req, 'performance.unpublished');
+  res.sendStatus(204);
+});
+// An admin sees their own published figures and nobody else's.
+admin.get('/api/admin/my-performance', staff, async (req, res) => {
+  const latest = await one('SELECT days, data, published_at AS "publishedAt" FROM performance_reports ORDER BY id DESC LIMIT 1');
+  const mine = latest?.data.find((r) => String(r.id) === String(req.user.id));
+  res.json(mine ? { days: latest.days, publishedAt: latest.publishedAt, figures: mine } : null);
+});
+
 // viewOnly: true or false sets the mode, null leaves it as it is.
 const MOVES = {
   approve: { from: ['pending'], to: 'active', viewOnly: false },

@@ -42,7 +42,7 @@ export async function findSession(req, kind, { touch = true } = {}) {
   if (!token) return null;
   const row = await one(
     `SELECT s.token_hash, s.mfa_pending, s.last_seen < now() - interval '1 minute' AS stale,
-            u.id, u.kind, u.role, u.view_only, u.name, u.email, u.totp_enabled, u.email_verified_at, (u.avatar IS NOT NULL) AS has_avatar
+            u.id, u.kind, u.role, u.view_only, u.roles, u.name, u.email, u.totp_enabled, u.email_verified_at, (u.avatar IS NOT NULL) AS has_avatar
        FROM sessions s JOIN users u ON u.id = s.user_id
       WHERE s.token_hash = $1 AND u.kind = $2 AND u.status = 'active'
         AND s.expires_at > now() AND s.last_seen > now() - make_interval(mins => $3)`,
@@ -91,8 +91,17 @@ export const staff = requireKind('staff');
 export const staffSetup = requireKind('staff', { allowMfaPending: true });
 export const owner = requireKind('staff', { owner: true });
 
+// What an admin may work on. No roles ticked means all of them; the main admin always has all.
+export const ROLES = ['items', 'chats', 'delivery', 'payments'];
+export const can = (user, ...roles) => user.role === 'owner' || !user.roles.length || roles.some((r) => user.roles.includes(r));
+export function checkRole(user, ...roles) {
+  if (!can(user, ...roles)) throw new HttpError(403, 'The main admin has not given you this role.');
+}
+// A signed-in admin holding at least one of these roles.
+export const needs = (...roles) => [staff, (req, res, next) => { checkRole(req.user, ...roles); next(); }];
+
 export const publicUser = (u) => ({
-  id: u.id, name: u.name, email: u.email, role: u.role, viewOnly: Boolean(u.view_only), hasAvatar: u.has_avatar,
+  id: u.id, name: u.name, email: u.email, role: u.role, viewOnly: Boolean(u.view_only), roles: u.roles || [], hasAvatar: u.has_avatar,
   verified: Boolean(u.email_verified_at),
 });
 

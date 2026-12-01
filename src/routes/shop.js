@@ -70,7 +70,7 @@ shop.get('/api/items/:id', async (req, res) => {
   const row = await one(
     `SELECT i.id, i.title, i.description, i.price_kes AS price, i.price_currency AS currency, i.price_amount::float AS amount, (i.stock = 0) AS "soldOut",
             (i.stock > 0 AND i.stock = i.reserved) AS "onHold", c.id AS "categoryId", c.name AS category,
-            i.action_label AS "actionLabel", i.action_url AS "actionUrl"
+            i.action_label AS "actionLabel", i.action_url AS "actionUrl", i.delivery_mode AS "deliveryMode"
        FROM items i JOIN categories c ON c.id = i.category_id WHERE i.id = $1 AND ${VISIBLE()}`, [itemId]);
   if (!row) throw new v.HttpError(404, 'This item is no longer available');
   // Customers get the button only when an admin has set a link for it.
@@ -105,14 +105,46 @@ shop.get('/media/item/:id/:variant', async (req, res) => {
   res.type('image/webp').send(img.data);
 });
 
+// ---------- shopping cart ----------
+shop.get('/api/cart', client, async (req, res) => {
+  const rows = await many(
+    `SELECT i.id, i.title, i.price_kes AS price, (i.stock = 0) AS "soldOut", (${VISIBLE()}) AS visible,
+            (SELECT id FROM item_images WHERE item_id = i.id ORDER BY id LIMIT 1) AS image
+       FROM cart_items c JOIN items i ON i.id = c.item_id WHERE c.user_id = $1 ORDER BY c.added_at`, [req.user.id]);
+  res.json(rows.map(({ visible, image, ...r }) => ({
+    ...r, available: visible && !r.soldOut,
+    image: visible && image ? imageUrl(image, r.soldOut ? 'blur' : 'thumb') : null,
+  })));
+});
+shop.put('/api/cart/:id', client, limit('cart', 60, 60), async (req, res) => {
+  const itemId = v.id(req.params.id);
+  if (!(await one(`SELECT 1 FROM items i WHERE i.id = $1 AND i.stock > 0 AND ${VISIBLE()}`, [itemId]))) throw new v.HttpError(404, 'This item is no longer available');
+  const { n } = await one('SELECT count(*)::int AS n FROM cart_items WHERE user_id = $1', [req.user.id]);
+  if (n >= 50) throw new v.HttpError(409, 'Your cart is full');
+  await query('INSERT INTO cart_items (user_id, item_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [req.user.id, itemId]);
+  res.sendStatus(204);
+});
+shop.delete('/api/cart/:id', client, async (req, res) => {
+  await query('DELETE FROM cart_items WHERE user_id = $1 AND item_id = $2', [req.user.id, v.id(req.params.id)]);
+  res.sendStatus(204);
+});
+
 // ---------- buying ----------
+// A location is optional. Anything that is not a real point on the map is refused.
+function place(value) {
+  if (value === undefined || value === null) return null;
+  const { lat, lon } = value;
+  if (typeof lat !== 'number' || typeof lon !== 'number' || !(Math.abs(lat) <= 90) || !(Math.abs(lon) <= 180)) throw new v.HttpError(400, 'That location is not valid');
+  return { lat, lon };
+}
 shop.post('/api/orders', client, limit('order', 10, 600), async (req, res) => {
   if (!mpesaConfigured()) throw new v.HttpError(503, 'M-Pesa payments are not set up yet');
   if (config.requireVerifiedEmail && !req.user.email_verified_at) throw new v.HttpError(403, 'Confirm your email first');
   const input = {
     itemId: v.id(req.body.itemId), phone: v.phone(req.body.phone),
     expected: req.body.expected ? v.int(req.body.expected, 'Price', 1, 250000) : null, // the price the customer saw
-    delivery: v.str(req.body.delivery, 'Delivery details', { min: 3, max: 300, multiline: true }),
+    delivery: v.str(req.body.delivery, 'Delivery details', { max: 300, multiline: true }), // required for physical items
+    location: place(req.body.location),
   };
   // Nobody can flood one phone with PIN prompts, even using many accounts.
   await hit(`stk-phone:${input.phone}`, 5, 3600);
@@ -121,7 +153,7 @@ shop.post('/api/orders', client, limit('order', 10, 600), async (req, res) => {
   res.status(201).json(order);
 });
 
-const ORDER_FIELDS = `o.ref, o.status, o.amount_kes AS amount, o.receipt, o.created_at AS "createdAt", o.fulfilled_at AS "fulfilledAt", i.id AS "itemId", i.title`;
+const ORDER_FIELDS = `o.ref, o.status, o.amount_kes AS amount, o.receipt, o.created_at AS "createdAt", o.fulfilled_at AS "fulfilledAt", i.id AS "itemId", i.title, o.delivery_mode AS mode, o.delivery, o.lat, o.lon`;
 shop.get('/api/orders', client, async (req, res) => {
   res.json(await many(`SELECT ${ORDER_FIELDS} FROM orders o JOIN items i ON i.id = o.item_id WHERE o.user_id = $1 ORDER BY o.id DESC LIMIT 50`, [req.user.id]));
 });

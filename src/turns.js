@@ -5,9 +5,24 @@ import { publish } from './events.js';
 
 // "Online" means a signed-in admin page has been open within the last minute.
 export const ONLINE_ADMIN = (u = 'u') => `${u}.kind = 'staff' AND ${u}.role = 'admin' AND ${u}.status = 'active'
-  AND NOT ${u}.view_only AND ${u}.seen_at > now() - interval '60 seconds'`;
+  AND NOT ${u}.view_only
+  AND (cardinality(${u}.roles) = 0 OR 'chats' = ANY(${u}.roles)) AND ${u}.seen_at > now() - interval '60 seconds'`;
 
-export const beat = (userId) => query('UPDATE users SET seen_at = now() WHERE id = $1', [userId]);
+// Each sign of life also adds the time since the last one to today's total.
+export const beat = (userId) => tx(async (db) => {
+  const { rows: [u] } = await db.query(`SELECT round(extract(epoch FROM now() - seen_at))::int AS gap FROM users WHERE id = $1 FOR UPDATE`, [userId]);
+  await db.query('UPDATE users SET seen_at = now() WHERE id = $1', [userId]);
+  if (u?.gap > 0 && u.gap <= 60) {
+    await db.query(`INSERT INTO admin_time (user_id, day, seconds) VALUES ($1, (now() AT TIME ZONE 'Africa/Nairobi')::date, $2)
+      ON CONFLICT (user_id, day) DO UPDATE SET seconds = admin_time.seconds + excluded.seconds`, [userId, u.gap]);
+  }
+});
+
+// A waiting chat is leaving this admin without their answer.
+export const recordMissed = (db, clientId) => db.query(
+  `INSERT INTO chat_events (admin_id, client_id, kind, seconds)
+   SELECT assigned_to, client_id, 'missed', greatest(0, extract(epoch FROM now() - waiting_since))::int
+     FROM threads WHERE client_id = $1 AND assigned_to IS NOT NULL AND waiting_since IS NOT NULL`, [clientId]);
 export const goOffline = (userId) => query('UPDATE users SET seen_at = NULL WHERE id = $1', [userId]);
 
 // Keeps the chat with its admin while they are online; otherwise gives it to the online admin who has waited
@@ -17,6 +32,7 @@ export async function giveTurn(db, clientId) {
   const { rows: [now] } = await db.query(
     `SELECT t.assigned_to FROM threads t JOIN users u ON u.id = t.assigned_to WHERE t.client_id = $1 AND ${ONLINE_ADMIN()}`, [clientId]);
   if (now) return now.assigned_to;
+  await recordMissed(db, clientId);
   const { rows: [next] } = await db.query(`SELECT id FROM users u WHERE ${ONLINE_ADMIN()} ORDER BY turn_at NULLS FIRST, id LIMIT 1`);
   if (next) await db.query('UPDATE users SET turn_at = clock_timestamp() WHERE id = $1', [next.id]);
   await db.query('UPDATE threads SET assigned_to = $2 WHERE client_id = $1', [clientId, next?.id ?? null]);

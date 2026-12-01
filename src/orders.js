@@ -21,28 +21,33 @@ export async function postMessage(db, { clientId, senderId = null, fromStaff, bo
     [clientId, senderId, fromStaff, itemId, body]);
   // Only an admin's own message answers a chat. Automatic shop messages promise a follow-up, so they wait too.
   const waiting = !(fromStaff && senderId);
-  await db.query('UPDATE threads SET last_id = $2, needs_reply = $3 WHERE client_id = $1', [clientId, rows[0].id, waiting]);
+  await db.query(`UPDATE threads SET last_id = $2, needs_reply = $3::boolean,
+      waiting_since = CASE WHEN $3::boolean THEN coalesce(waiting_since, now()) END WHERE client_id = $1`, [clientId, rows[0].id, waiting]);
   if (waiting) await giveTurn(db, clientId);
   else await db.query('UPDATE staff_notes SET read_at = now() WHERE client_id = $1 AND to_user = $2 AND read_at IS NULL', [clientId, senderId]);
   await publish({ type: 'message', clientId }, db);
   return rows[0].id;
 }
 
-export async function createOrder(user, { itemId, phone, delivery, expected }) {
+export async function createOrder(user, { itemId, phone, delivery, location, expected }) {
   // 1) Reserve one unit.
   const order = await tx(async (db) => {
     await db.query('SELECT pg_advisory_xact_lock(727002, $1)', [user.id % 2147483647]);
-    const { rows: [item] } = await db.query(`SELECT id, price_kes, stock, reserved FROM items i WHERE id = $1 AND ${VISIBLE()} FOR UPDATE`, [itemId]);
+    const { rows: [item] } = await db.query(`SELECT id, price_kes, stock, reserved, delivery_mode FROM items i WHERE id = $1 AND ${VISIBLE()} FOR UPDATE`, [itemId]);
     if (!item) throw new HttpError(404, 'This item is no longer available');
     // Dollar and pound prices move with the exchange rate: never charge a different amount from the one shown.
     if (expected && expected !== item.price_kes) throw new HttpError(409, 'The price has changed. Reload the page to see the new price.');
+    // Online items are sent to the customer, so no delivery details or location are kept.
+    const online = item.delivery_mode === 'online';
+    if (!online && delivery.length < 3) throw new HttpError(400, 'Delivery details are required');
+    const where = online ? null : location;
     if (item.stock - item.reserved < 1) throw new HttpError(409, item.stock === 0 ? 'Sorry, this item is out of stock' : 'Someone is paying for this item right now. Try again in a few minutes.');
     const { rows: [mine] } = await db.query(`SELECT count(*)::int AS n, count(*) FILTER (WHERE item_id = $2)::int AS same FROM orders WHERE user_id = $1 AND status = 'pending'`, [user.id, itemId]);
     if (mine.same > 0 || mine.n >= 2) throw new HttpError(409, 'Finish the payment prompt already on your phone first');
     await db.query('UPDATE items SET reserved = reserved + 1 WHERE id = $1', [item.id]);
     const { rows: [o] } = await db.query(
-      `INSERT INTO orders (ref, user_id, item_id, amount_kes, phone, delivery, status) VALUES ($1,$2,$3,$4,$5,$6,'pending') RETURNING *`,
-      [newRef(), user.id, item.id, item.price_kes, phone, delivery]); // the price always comes from the database
+      `INSERT INTO orders (ref, user_id, item_id, amount_kes, phone, delivery, status, delivery_mode, lat, lon) VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9) RETURNING *`,
+      [newRef(), user.id, item.id, item.price_kes, phone, online ? '' : delivery, item.delivery_mode, where?.lat ?? null, where?.lon ?? null]); // the price always comes from the database
     return o;
   });
   // 2) Ask Safaricom to show the PIN prompt (outside the transaction: never hold locks while waiting on a network).
@@ -104,7 +109,8 @@ export function settlePaid(orderId, receipt = null) {
               sold_out_at = CASE WHEN stock - 1 = 0 THEN now() ELSE sold_out_at END WHERE id = $1`,
       [item.id, order.holds_stock ? 1 : 0]);
     await db.query(`UPDATE orders SET status = 'paid', holds_stock = false, receipt = coalesce($2, receipt), paid_at = now(), note = '' WHERE id = $1`, [order.id, receipt]);
-    await postMessage(db, { clientId: order.user_id, fromStaff: true, itemId: item.id, body: `Payment received for "${item.title}" (order ${order.ref}). We will arrange delivery with you here.` });
+    await postMessage(db, { clientId: order.user_id, fromStaff: true, itemId: item.id, body: `Payment received for "${item.title}" (order ${order.ref}). ${order.delivery_mode === 'online' ? 'We will send it to you here in chat.' : 'We will arrange delivery with you here.'}` });
+    await db.query('DELETE FROM cart_items WHERE user_id = $1 AND item_id = $2', [order.user_id, order.item_id]);
   });
 }
 

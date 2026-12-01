@@ -1,5 +1,6 @@
 // The customer side. The part of the address after "#" chooses the page.
-import { h, api, session, money, when, form, field, act, avatar, footer, chatBox, codeField, foreign, SIGNS, ratesCredit } from './lib.js';
+import { h, api, session, money, when, form, field, act, avatar, footer, chatBox, codeField, foreign, SIGNS, ratesCredit, locationLinks } from './lib.js';
+import { startAssistant } from './assistant.js';
 
 const view = document.getElementById('view');
 const nav = document.getElementById('nav');
@@ -30,7 +31,8 @@ async function drawNav() {
   const link = (hash, text) => h('a', { href: hash, 'aria-current': location.hash.startsWith(hash) && 'page' }, text);
   if (!session.user) return nav.replaceChildren(link('#/login', 'Sign in'), link('#/register', 'Create account'));
   const { unread } = await api('/api/chat/unread').catch(() => ({ unread: 0 }));
-  nav.replaceChildren(link('#/chat', unread ? `Chat (${unread})` : 'Chat'), link('#/orders', 'My orders'),
+  const cart = await api('/api/cart').catch(() => []);
+  nav.replaceChildren(link('#/cart', cart.length ? `Cart (${cart.length})` : 'Cart'), link('#/chat', unread ? `Chat (${unread})` : 'Chat'), link('#/orders', 'My orders'),
     h('a', { href: '#/account', class: 'row' }, avatar(session.user.hasAvatar && session.user.id), session.user.name.split(' ')[0]));
 }
 
@@ -114,6 +116,10 @@ async function item(id) {
   };
   thumbs.append(...data.images.map((im, n) => h('button', { type: 'button', 'aria-label': `Photo ${n + 1}`, onclick: () => pick(n) }, h('img', { src: im.url, alt: '', loading: 'lazy' }))));
 
+  const online = data.deliveryMode === 'online';
+  const inCart = session.user && !data.soldOut ? (await api('/api/cart')).some((i) => i.id === data.id) : false;
+  const cartButton = () => (inCart ? h('a', { class: 'button ghost', href: '#/cart' }, 'In your cart: view cart')
+    : act('Add to cart', async () => { await api(`/api/cart/${data.id}`, { method: 'PUT' }); await drawNav(); await route(); }, 'second'));
   let action;
   if (data.soldOut) {
     action = [h('p', { class: 'tag' }, 'Out of stock'), h('p', {}, 'Someone has already bought this item.'),
@@ -126,18 +132,89 @@ async function item(id) {
     action = [config.paymentsTestMode && h('p', { class: 'safety' }, 'M-Pesa is running in test mode. No real money is taken and nothing is delivered yet.'),
       data.onHold && h('p', { class: 'safety' }, 'Another customer is paying for this item right now.'),
       form([field('M-Pesa phone number', 'phone', { type: 'tel', required: true, placeholder: '0712 345 678', autocomplete: 'tel' }),
-        field('Delivery details', 'delivery', { tag: 'textarea', required: true, maxlength: '300', placeholder: 'Town, street or pickup point' })],
+        online ? h('p', { class: 'muted' }, 'This item is sent to you online, so no delivery details are needed.')
+          : field('Delivery details', 'delivery', { tag: 'textarea', required: true, minlength: '3', maxlength: '300', placeholder: 'Town, street or pickup point' })],
       `Pay ${money(data.price)}`, async (f) => {
-        const order = await api('/api/orders', { method: 'POST', body: { itemId: data.id, expected: data.price, ...f } });
+        let location = null;
+        if (!online) {
+          const answer = await confirmDelivery(data, f);
+          if (!answer) return; // they went back to change something
+          location = answer.location;
+        }
+        const order = await api('/api/orders', { method: 'POST', body: { itemId: data.id, expected: data.price, ...f, location } });
         go(`#/order/${order.ref}`);
       })];
   }
+  if (session.user && !data.soldOut) action = [h('p', { class: 'row' }, cartButton()), ...action];
   show(h('div', { class: 'two' },
     h('div', {}, h('div', { class: `photo big ${data.soldOut ? 'sold' : ''}` }, data.images.length > 0 && main), thumbs, caption),
     h('div', {}, h('p', { class: 'muted' }, data.category), h('h1', {}, data.title), priceBlock(data, rates),
       h('p', { class: 'pre' }, data.description), linkButton(data.action), h('div', { class: 'panel' }, action),
       session.user && !data.soldOut && h('p', {}, act('Ask about this item', () => { aboutItem = data; go('#/chat'); })))));
   pick(0);
+}
+
+// The last look before paying for something that will be delivered: the details, and where the phone says
+// the customer is right now. The location is read once, only here, and sharing it is optional.
+function confirmDelivery(data, f) {
+  return new Promise((resolve) => {
+    let location = null;
+    const map = h('div', { class: 'map' });
+    const said = h('p', { class: 'muted', 'aria-live': 'polite' });
+    const retry = h('button', { type: 'button', class: 'ghost', onclick: () => locate() }, 'Try location again');
+    const ok = h('button', { type: 'button', onclick: () => finish({ location }) }, 'Confirm and pay');
+    const box = h('dialog', { class: 'confirm', 'aria-labelledby': 'confirm-title' },
+      h('h2', { id: 'confirm-title' }, 'Confirm delivery details'),
+      h('p', {}, h('strong', {}, data.title), ` · ${money(data.price)}`),
+      h('p', {}, `M-Pesa phone: ${f.phone}`), h('p', { class: 'pre' }, `Deliver to: ${f.delivery}`),
+      map, said, h('div', { class: 'row actions' }, ok, h('button', { type: 'button', class: 'ghost', onclick: () => finish(null) }, 'Back'), retry));
+    function finish(result) { box.close(); box.remove(); window.removeEventListener('hashchange', leave); resolve(result); }
+    const leave = () => finish(null);
+    function failed() {
+      said.textContent = 'We could not get your location. Allow location in your browser and try again, or continue with the written details only.';
+      ok.textContent = 'Pay without location';
+      ok.disabled = false;
+      retry.hidden = false;
+    }
+    function locate() {
+      location = null;
+      map.replaceChildren();
+      retry.hidden = true;
+      ok.disabled = true;
+      said.textContent = 'Finding your location. Allow it if your browser asks.';
+      if (!navigator.geolocation) return failed();
+      navigator.geolocation.getCurrentPosition(({ coords }) => {
+        const lat = Number(coords.latitude.toFixed(6));
+        const lon = Number(coords.longitude.toFixed(6));
+        location = { lat, lon };
+        const area = [lon - 0.005, lat - 0.003, lon + 0.005, lat + 0.003].map((n) => n.toFixed(6)).join(',');
+        map.replaceChildren(h('iframe', { title: 'Map of your location', sandbox: 'allow-scripts allow-same-origin',
+          src: `https://www.openstreetmap.org/export/embed.html?bbox=${encodeURIComponent(area)}&layer=mapnik&marker=${lat}%2C${lon}` }), locationLinks(lat, lon));
+        said.textContent = `This is where you are now (accurate to about ${Math.round(coords.accuracy)} m). The shop will see it with your order.`;
+        ok.textContent = 'Confirm and pay';
+        ok.disabled = false;
+        retry.hidden = false;
+      }, failed, { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 });
+    }
+    box.addEventListener('cancel', (e) => { e.preventDefault(); finish(null); }); // the Escape key
+    window.addEventListener('hashchange', leave);
+    document.body.append(box);
+    box.showModal();
+    locate();
+  });
+}
+
+async function cart() {
+  const list = await api('/api/cart');
+  const total = list.filter((i) => i.available).reduce((sum, i) => sum + i.price, 0);
+  show(h('h1', {}, 'My cart'), list.length ? h('div', {}, h('ul', { class: 'list' }, list.map((i) => h('li', { class: 'row' },
+    i.image && h('img', { class: 'cart-pic', src: i.image, alt: '' }),
+    h('div', { class: 'grow' }, h('a', { href: `#/item/${i.id}` }, i.title), h('div', { class: 'price' }, money(i.price)),
+      !i.available && h('span', { class: 'tag' }, i.soldOut ? 'Out of stock' : 'No longer available')),
+    i.available && h('a', { class: 'button', href: `#/item/${i.id}` }, 'Buy'),
+    act('Remove', async () => { await api(`/api/cart/${i.id}`, { method: 'DELETE' }); await drawNav(); await route(); })))),
+  h('p', { class: 'price' }, `Total: ${money(total)}`), h('p', { class: 'muted' }, 'Items are paid for one at a time. Adding to the cart does not reserve them.'))
+    : h('p', {}, 'Your cart is empty. ', h('a', { href: '#/' }, 'Browse items')));
 }
 
 const STATUS = { pending: 'Waiting for payment', paid: 'Paid', failed: 'Not paid', review: 'Being checked', refund_due: 'Refund due', refunded: 'Refunded' };
@@ -151,11 +228,12 @@ async function order(ref) {
   for (let tries = 0; mine === page; tries += 1) {
     const o = await api(`/api/orders/${encodeURIComponent(ref)}`);
     if (mine !== page) return;
-    box.replaceChildren(h('h1', {}, STATUS[o.status]), ...orderLine(o),
+    box.replaceChildren(...[h('h1', {}, STATUS[o.status]), ...orderLine(o).flat(),
+      o.delivery && h('p', { class: 'pre' }, `Deliver to: ${o.delivery}`), o.lat !== null && locationLinks(o.lat, o.lon),
       h('p', {}, o.status === 'pending' ? 'Check your phone and enter your M-Pesa PIN. This page will update on its own.'
-        : o.status === 'paid' ? 'Thank you. We will arrange delivery with you in chat.'
+        : o.status === 'paid' ? (o.mode === 'online' ? 'Thank you. We will send it to you in chat.' : 'Thank you. We will arrange delivery with you in chat.')
           : o.status === 'failed' ? 'The payment did not go through. If money left your M-Pesa account, please message us in chat.' : 'An admin will message you in chat.'),
-      h('div', { class: 'row' }, h('a', { class: 'button', href: '#/chat' }, 'Open chat'), h('a', { class: 'button ghost', href: `#/item/${o.itemId}` }, 'Back to item')));
+      h('div', { class: 'row' }, h('a', { class: 'button', href: '#/chat' }, 'Open chat'), h('a', { class: 'button ghost', href: `#/item/${o.itemId}` }, 'Back to item'))].filter(Boolean));
     if (o.status !== 'pending' || tries > 100) return;
     await new Promise((r) => setTimeout(r, 3000));
   }
@@ -250,12 +328,12 @@ async function verify(token) {
   authPage('Email confirmed', h('a', { class: 'button', href: '#/' }, 'Go to the shop'));
 }
 
-const routes = { '': home, item, order, orders, chat, account, login, register, forgot, verify };
+const routes = { '': home, item, order, orders, cart, chat, account, login, register, forgot, verify };
 async function route() {
   page += 1;
   onLive = () => {};
   const [, name = '', arg] = location.hash.split('/');
-  const needsUser = ['order', 'orders', 'chat', 'account'].includes(name);
+  const needsUser = ['order', 'orders', 'cart', 'chat', 'account'].includes(name);
   if (needsUser && !session.user) return go('#/login');
   try { await (Object.hasOwn(routes, name) ? routes[name] : home)(arg); }
   catch (e) { show(h('div', { class: 'panel narrow' }, h('p', {}, e.message), h('a', { href: '#/' }, 'Back to the shop'))); }
@@ -272,3 +350,4 @@ footer(config);
 await refreshMe();
 window.addEventListener('hashchange', route);
 await route();
+startAssistant();

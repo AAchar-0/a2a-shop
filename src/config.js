@@ -20,6 +20,8 @@ if (appKey.length !== 32) throw new Error('APP_KEY must be 32 random bytes in ba
 const publicUrl = required('PUBLIC_URL', 'http://localhost:3000').replace(/\/$/, '');
 if (production && !publicUrl.startsWith('https://')) throw new Error('PUBLIC_URL must start with https:// in production.');
 
+if (production && env.AI_BASE_URL && !env.AI_BASE_URL.startsWith('https://')) throw new Error('AI_BASE_URL must start with https://');
+
 const mpesaEnv = env.MPESA_ENV === 'production' ? 'production' : 'sandbox';
 // MPESA_BASE_URL exists only so automated tests can point at a fake Safaricom. It is ignored in production.
 const mpesaBase = (!production && env.MPESA_BASE_URL)
@@ -42,6 +44,13 @@ export const config = {
   sourceUrl: env.SOURCE_URL || 'https://github.com/AAchar-0/a2a-shop',
   // RATES_URL exists only so automated tests can use made-up rates. It is ignored in production.
   ratesUrl: (!production && env.RATES_URL) || 'https://open.er-api.com/v6/latest/KES',
+  // The shop assistant (Groq's free plan by default). Without a key it is simply switched off.
+  ai: {
+    apiKey: env.AI_API_KEY || '',
+    model: env.AI_MODEL || 'openai/gpt-oss-120b',
+    baseUrl: (env.AI_BASE_URL || 'https://api.groq.com/openai/v1').replace(/\/+$/, ''),
+    dailyLimit: int(env.AI_DAILY_LIMIT, 300),
+  },
   mail: { brevoKey: env.BREVO_API_KEY || '', from: env.MAIL_FROM || '' },
   mpesa: {
     env: mpesaEnv,

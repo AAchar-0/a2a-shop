@@ -195,3 +195,50 @@ CREATE TABLE IF NOT EXISTS staff_notes (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS staff_notes_unread ON staff_notes (to_user, id) WHERE read_at IS NULL;
+
+-- Admin roles, item delivery mode, delivery location, shopping cart and performance records.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                  WHERE table_schema = current_schema() AND table_name = 'users' AND column_name = 'roles') THEN
+    -- An empty list means every role.
+    ALTER TABLE users ADD COLUMN roles text[] NOT NULL DEFAULT '{}' CHECK (roles <@ ARRAY['items','chats','delivery','payments']);
+    ALTER TABLE items ADD COLUMN delivery_mode text NOT NULL DEFAULT 'physical' CHECK (delivery_mode IN ('physical','online'));
+    ALTER TABLE orders ADD COLUMN delivery_mode text NOT NULL DEFAULT 'physical' CHECK (delivery_mode IN ('physical','online'));
+    ALTER TABLE orders ADD COLUMN lat double precision CHECK (lat BETWEEN -90 AND 90);
+    ALTER TABLE orders ADD COLUMN lon double precision CHECK (lon BETWEEN -180 AND 180);
+    ALTER TABLE threads ADD COLUMN waiting_since timestamptz;   -- when the customer started waiting
+    UPDATE threads t SET waiting_since = m.created_at FROM messages m WHERE m.id = t.last_id AND t.needs_reply;
+  END IF;
+END $$;
+CREATE TABLE IF NOT EXISTS cart_items (
+  user_id  bigint NOT NULL REFERENCES users ON DELETE CASCADE,
+  item_id  bigint NOT NULL REFERENCES items ON DELETE CASCADE,
+  added_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_id, item_id)
+);
+-- Time each admin had the admin page open, per day (Nairobi time).
+CREATE TABLE IF NOT EXISTS admin_time (
+  user_id bigint NOT NULL REFERENCES users ON DELETE CASCADE,
+  day     date NOT NULL,
+  seconds int NOT NULL,
+  PRIMARY KEY (user_id, day)
+);
+-- 'answered': an admin ended a customer's wait. 'missed': a waiting chat was passed on from them unanswered.
+CREATE TABLE IF NOT EXISTS chat_events (
+  id        bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  admin_id  bigint NOT NULL REFERENCES users ON DELETE CASCADE,
+  client_id bigint NOT NULL REFERENCES users ON DELETE CASCADE,
+  kind      text NOT NULL CHECK (kind IN ('answered','missed')),
+  seconds   int NOT NULL,
+  at        timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS chat_events_admin ON chat_events (admin_id, at);
+CREATE INDEX IF NOT EXISTS audit_actor ON audit_log (actor_id, at);
+-- Performance figures the main admin chose to publish. Each admin sees only their own row.
+CREATE TABLE IF NOT EXISTS performance_reports (
+  id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  days         int NOT NULL,
+  data         jsonb NOT NULL,
+  published_at timestamptz NOT NULL DEFAULT now()
+);

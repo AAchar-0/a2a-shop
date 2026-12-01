@@ -1,7 +1,11 @@
 // The admin side. The server checks every action; hiding a button here is only for convenience.
-import { h, api, session, money, when, form, field, act, avatar, footer, chatBox, codeField, foreign, SIGNS, ratesCredit } from './lib.js';
+import { h, api, session, money, when, form, field, act, avatar, footer, chatBox, codeField, foreign, SIGNS, ratesCredit, locationLinks } from './lib.js';
 
 const view = document.getElementById('view');
+const ROLES = [['items', 'Items'], ['chats', 'Chats'], ['delivery', 'Delivery'], ['payments', 'Payments']];
+// What this person may work on. No roles ticked means all of them. The server checks the same thing.
+const can = (...roles) => session.user.role === 'owner' || !session.user.roles.length || roles.some((r) => session.user.roles.includes(r));
+const isOwner = () => session.user.role === 'owner';
 const nav = document.getElementById('nav');
 let live;
 let onLive = () => {};
@@ -11,7 +15,7 @@ view.before(banner);
 const notes = h('div', { class: 'notes' });
 view.before(notes);
 async function drawNotes() {
-  const list = session.user && session.user.role !== 'owner' ? await api('/api/admin/notes').catch(() => []) : [];
+  const list = session.user && !isOwner() && can('chats') ? await api('/api/admin/notes').catch(() => []) : [];
   notes.replaceChildren(...list.map((n) => h('div', { class: 'note', role: 'alert' },
     h('strong', {}, `Main admin, about ${n.customer}: `), h('span', { class: 'pre' }, n.body),
     h('div', { class: 'row' }, h('a', { class: 'button ghost', href: `#/chat/${n.clientId}` }, 'Open chat'),
@@ -111,8 +115,9 @@ async function items() {
     const rows = await api(`/api/admin/items?${params}`);
     if (!before) list.replaceChildren();
     list.append(...rows.map((i) => h('li', { class: 'row' },
-      h('a', { class: 'grow', href: `#/item/${i.id}` }, i.title),
-      h('span', {}, `${money(i.price)}${i.currency === 'KES' ? '' : ` (set as ${foreign(i.amount, i.currency)})`} · ${i.category} · qty ${i.stock}${i.reserved ? ` (${i.reserved} being paid)` : ''} · ${i.photos} photos`),
+      h('a', { class: 'grow', href: `#/item/${i.id}` }, i.title), h('a', { class: 'button ghost', href: `#/item/${i.id}` }, 'Edit'),
+      !i.photos && h('span', { class: 'tag urgent' }, 'needs a photo'), i.deliveryMode === 'online' && h('span', { class: 'tag' }, 'online'),
+      h('span', {}, `${money(i.price)}${i.currency === 'KES' ? '' : ` (set as ${foreign(i.amount, i.currency)})`} · ${i.category} · qty ${i.stock}${i.reserved ? ` (${i.reserved} being paid)` : ''} · ${i.photos} photo${i.photos === 1 ? '' : 's'}`),
       h('span', { class: `tag ${i.status}` }, i.status), i.waiting && h('span', { class: 'tag' }, 'changes waiting'))));
     more.replaceChildren(rows.length === 50 ? act('Show more', () => load(rows.at(-1).id)) : '');
   }
@@ -123,7 +128,10 @@ async function items() {
 
 async function item(arg) {
   const categories = await api('/api/categories');
-  if (!categories.length) return go('#/categories');
+  if (!categories.length) {
+    if (isOwner()) return go('#/categories');
+    return show(h('p', {}, 'There are no categories yet. Ask the main admin to add one first.'));
+  }
   const isNew = arg === 'new';
   const data = isNew ? { stock: 1, status: 'draft', images: [], categoryId: categories[0].id } : await api(`/api/admin/items/${arg}`);
   // Changes saved in view only mode fill the form, ready for someone who may publish.
@@ -131,6 +139,7 @@ async function item(arg) {
   // (Changes saved before prices had a currency are in shillings.)
   if (waiting) { const { by, ...fields } = waiting; Object.assign(data, { currency: 'KES', amount: null }, fields); }
   const price = await priceField(data);
+  const first = isNew && h('input', { id: 'photos', type: 'file', multiple: true, required: true, accept: 'image/jpeg,image/png,image/webp' });
   const details = form([
     field('Category', 'categoryId', { tag: 'select', options: categories.map((c) => [c.id, c.name]), value: String(data.categoryId) }),
     field('Title', 'title', { required: true, minlength: '3', maxlength: '100', value: data.title }),
@@ -139,13 +148,26 @@ async function item(arg) {
     field('Button link (optional)', 'actionUrl', { type: 'url', maxlength: '500', value: data.actionUrl, placeholder: 'https://', hint: 'Where the button takes them. It can be a website, an app, a download, an email (mailto:) or a phone number (tel:). Leave it empty and customers see no button.' }),
     field('Extra search words', 'keywords', { maxlength: '200', value: data.keywords, hint: 'For example: sneakers, size 42, leather' }),
     price,
+    isNew && [h('label', { for: 'photos' }, 'Photos (at least one is required)'), first],
+    field('Mode of delivery', 'deliveryMode', { tag: 'select', options: [['physical', 'Physical (we deliver it)'], ['online', 'Online (a website, file or service)']], value: data.deliveryMode || 'physical',
+      hint: 'For online items, customers are not asked for delivery details.' }),
     field('Quantity', 'stock', { type: 'number', required: true, min: '0', value: data.stock }),
     field('Visibility', 'status', { tag: 'select', options: [['draft', 'Draft (hidden)'], ['published', 'Published (customers see it)']], value: data.status === 'published' ? 'published' : 'draft' }),
-  ], isNew ? 'Create item, then add photos' : 'Save changes', async (f) => {
+  ], isNew ? 'Create item' : 'Save changes', async (f) => {
     const body = { ...f, categoryId: Number(f.categoryId), price: Number(f.price), stock: Number(f.stock), version: data.version };
     if (isNew) {
+      // Saved as a draft first, then the photos go up, then it is published if that was chosen.
+      // (A view only admin's wish to publish is simply recorded by the server.)
+      const wanted = body.status;
+      if (!session.user.viewOnly) body.status = 'draft';
       const created = await api('/api/admin/items', { method: 'POST', body });
-      if (created.held) alert(created.held);
+      try {
+        for (const file of [...first.files].slice(0, 10)) await api(`/api/admin/items/${created.id}/images`, { method: 'POST', file });
+        if (!session.user.viewOnly && wanted === 'published') {
+          await api(`/api/admin/items/${created.id}`, { method: 'PUT', body: { ...body, status: wanted, version: created.version } });
+        }
+        if (created.held) alert(created.held);
+      } catch (err) { alert(`The item was saved as a draft, but: ${err.message}`); }
       return go(`#/item/${created.id}`);
     }
     const r = await api(`/api/admin/items/${arg}`, { method: 'PUT', body });
@@ -170,6 +192,7 @@ async function item(arg) {
     const text = h('input', { maxlength: '300', value: im.description, placeholder: 'Description (optional)', 'aria-label': 'Photo description' });
     return h('div', { class: 'card' }, h('div', { class: 'photo' }, h('img', { src: im.url, alt: '' })), h('div', { class: 'body' }, text,
       h('div', { class: 'row actions' }, act('Save', async () => { await api(`/api/admin/images/${im.id}`, { method: 'PATCH', body: { description: text.value } }); }),
+        data.images.length > 1 &&
         act('Delete', async () => { await api(`/api/admin/images/${im.id}`, { method: 'DELETE' }); go(`#/item/${arg}`); }, 'danger'))));
   }));
   const notice = waiting && h('div', { class: 'safety' },
@@ -186,6 +209,7 @@ async function item(arg) {
 }
 
 async function categories() {
+  if (!isOwner()) return go('#/items');
   const list = await api('/api/categories');
   show(h('h1', {}, 'Categories'), h('div', { class: 'panel narrow' }, form(field('New category', 'name', { required: true, maxlength: '40' }), 'Add', async (f) => {
     await api('/api/admin/categories', { method: 'POST', body: f }); go('#/categories');
@@ -205,13 +229,13 @@ async function orders() {
   const list = (rows) => h('ul', { class: 'list' }, rows.map((o) => h('li', {},
     h('div', { class: 'row' }, h('strong', { class: 'grow' }, `${o.title} · ${money(o.amount)}`), h('span', { class: `tag ${o.status}` }, o.status.replace('_', ' '))),
     h('div', { class: 'muted' }, `${o.ref}${session.user.viewOnly ? ' · Customer details hidden' : ` · ${o.customer} · ${o.phone}`} · ${when(o.createdAt)}${o.receipt ? ` · M-Pesa ${o.receipt}` : ''}${o.fulfilledAt ? ' · Delivered' : ''}`),
-    h('div', { class: 'pre' }, o.delivery), o.note && h('div', {}, o.note),
-    h('div', { class: 'row' }, o.clientId && h('a', { class: 'button ghost', href: `#/chat/${o.clientId}` }, 'Chat'),
-      o.status === 'paid' && !o.fulfilledAt && run(o, 'fulfil', 'Mark delivered'),
-      ['pending', 'review', 'failed'].includes(o.status) && run(o, 'recheck', 'Check with M-Pesa'),
-      o.status === 'review' && run(o, 'release', 'Close and free the item', 'Only do this if your M-Pesa statement shows NO money for this order. Continue?'),
-      o.status === 'review' && run(o, 'owe-refund', 'Money received: refund it', 'Use this if your statement shows the money arrived. Continue?'),
-      o.status === 'refund_due' && run(o, 'refunded', 'I have refunded it', 'Confirm you sent the money back?')))));
+    h('div', { class: 'pre' }, o.mode === 'online' ? 'Online item: send it in chat.' : o.delivery), o.lat !== null && o.lat !== undefined && locationLinks(o.lat, o.lon), o.note && h('div', {}, o.note),
+    h('div', { class: 'row' }, o.clientId && can('chats') && h('a', { class: 'button ghost', href: `#/chat/${o.clientId}` }, 'Chat'),
+      can('delivery') && o.status === 'paid' && !o.fulfilledAt && run(o, 'fulfil', 'Mark delivered'),
+      can('payments') && ['pending', 'review', 'failed'].includes(o.status) && run(o, 'recheck', 'Check with M-Pesa'),
+      can('payments') && o.status === 'review' && run(o, 'release', 'Close and free the item', 'Only do this if your M-Pesa statement shows NO money for this order. Continue?'),
+      can('payments') && o.status === 'review' && run(o, 'owe-refund', 'Money received: refund it', 'Use this if your statement shows the money arrived. Continue?'),
+      can('payments') && o.status === 'refund_due' && run(o, 'refunded', 'I have refunded it', 'Confirm you sent the money back?')))));
   show(h('h1', {}, 'Orders'), h('p', { class: 'muted' }, 'Only M-Pesa can mark an order paid.'), h('h2', {}, `Needs action (${open.length})`), list(open), h('h2', {}, 'Other recent orders'), list(recent));
 }
 
@@ -231,7 +255,6 @@ async function chats() {
 async function chat(clientId) {
   if (!/^\d+$/.test(clientId)) return go('#/chats');
   const { box, refresh } = chatBox(`/api/admin/threads/${clientId}`, true);
-  const isOwner = session.user.role === 'owner';
   const status = h('div', { class: 'row', 'aria-live': 'polite' });
   // The forms are made once and only hidden or shown, so live updates never wipe what is being typed.
   const reply = form(field('Reply', 'body', { tag: 'textarea', required: true, maxlength: '2000' }), 'Send', async (f, el) => {
@@ -247,17 +270,18 @@ async function chat(clientId) {
     await refresh();
     const turn = await api(`/api/admin/threads/${clientId}/turn`);
     status.replaceChildren(...[needsReply(turn), turn.assignee && h('span', { class: 'muted' }, turn.mine ? 'This chat is yours.' : `With ${turn.assignee}${turn.online ? '' : ' (offline)'}.`),
-      !isOwner && !turn.canReply && h('span', { class: 'muted' }, 'You can read it, but it is not your turn.')].filter(Boolean));
+      !isOwner() && !turn.canReply && h('span', { class: 'muted' }, 'You can read it, but it is not your turn.')].filter(Boolean));
     reply.hidden = !turn.canReply;
-    remind.hidden = !(isOwner && turn.assignee);
+    remind.hidden = !(isOwner() && turn.assignee);
   }
-  show(h('h1', {}, 'Chat'), status, box, reply, remind, isOwner && sent);
+  show(h('h1', {}, 'Chat'), status, box, reply, remind, isOwner() && sent);
   onLive = update;
   await update();
 }
 
-function profile() {
+async function profile() {
   const u = session.user;
+  const mine = isOwner() ? null : await api('/api/admin/my-performance');
   const picture = h('input', { type: 'file', accept: 'image/jpeg,image/png,image/webp', 'aria-label': 'Choose profile picture',
     onchange: async (e) => {
       try { await api('/api/admin/profile/avatar', { method: 'PUT', file: e.target.files[0] }); location.reload(); } catch (err) { alert(err.message); }
@@ -267,43 +291,100 @@ function profile() {
   h('h2', {}, 'Change password'), h('div', { class: 'panel' }, form([field('Current password', 'current', { type: 'password', required: true }),
     field('New password', 'next', { type: 'password', required: true, minlength: '12', autocomplete: 'new-password' })], 'Change', async (f, el) => {
     await api('/api/admin/profile/password', { method: 'POST', body: f }); el.reset(); alert('Password changed.');
-  })), h('p', {}, act('Sign out', async () => { await api('/api/admin/auth/logout', { method: 'POST' }); await start(); }, 'danger'))));
+  })), mine && [h('h2', {}, 'My performance'), h('div', { class: 'panel' },
+    h('p', { class: 'muted' }, `Published ${when(mine.publishedAt)}, covering ${period(mine.days)}.`), figures(mine.figures))], h('p', {}, act('Sign out', async () => { await api('/api/admin/auth/logout', { method: 'POST' }); await start(); }, 'danger'))));
 }
 
 async function team() {
   const rows = await api('/api/admin/staff');
+  // Tick what an admin works on, then save. Nothing ticked means everything.
+  const roles = (s) => {
+    const boxes = ROLES.map(([value, text]) => h('label', {}, h('input', { type: 'checkbox', value, checked: s.roles.includes(value) }), text));
+    const said = h('span', { class: 'muted', 'aria-live': 'polite' }, s.roles.length ? '' : 'All roles');
+    return h('div', { class: 'roles', role: 'group', 'aria-label': `Roles for ${s.name}` }, boxes, act('Save roles', async () => {
+      const chosen = boxes.map((b) => b.querySelector('input')).filter((i) => i.checked).map((i) => i.value);
+      await api(`/api/admin/staff/${s.id}/roles`, { method: 'PUT', body: { roles: chosen } });
+      said.textContent = chosen.length ? 'Saved' : 'Saved: all roles';
+    }), said);
+  };
   const run = (s, action, label, cls) => act(label, async () => {
     if (action === 'remove' && !confirm(`Remove ${s.name}? They are signed out at once.`)) return;
     await api(`/api/admin/staff/${s.id}/${action}`, { method: 'POST' }); go('#/team');
   }, cls);
-  show(h('h1', {}, 'Admins'), h('p', { class: 'muted' }, 'Approve only people you know. Check the email with them first.'), h('ul', { class: 'list' }, rows.map((s) => h('li', { class: 'row' },
+  show(h('h1', {}, 'Admins'), h('p', { class: 'muted' }, 'Approve only people you know. Check the email with them first. Leave all roles unticked to give an admin every role.'), h('ul', { class: 'list' }, rows.map((s) => h('li', {}, h('div', { class: 'row' },
     avatar(s.id), h('span', { class: 'grow' }, `${s.name} · ${s.email}`), h('span', { class: `tag ${s.status}` }, `${s.role} · ${s.status}`),
     s.role === 'admin' && s.status !== 'pending' && s.status !== 'removed' && h('span', { class: 'tag' }, s.viewOnly ? 'view only' : 'publishing'),
     s.role === 'admin' && [s.status === 'pending' && (s.confirmed ? [run(s, 'approve', 'Approve for publishing', ''), run(s, 'approve-view', 'Approve as view only', 'second')] : h('span', { class: 'muted' }, 'waiting for email confirmation')), s.status === 'active' && run(s, 'suspend', 'Suspend'),
       ['active', 'suspended'].includes(s.status) && (s.viewOnly ? run(s, 'publishing', 'Allow publishing') : run(s, 'view-only', 'Make view only')),
-      s.status === 'suspended' && run(s, 'restore', 'Restore'), s.status !== 'removed' && run(s, 'remove', 'Remove', 'danger')]))));
+      s.status === 'suspended' && run(s, 'restore', 'Restore'), s.status !== 'removed' && run(s, 'remove', 'Remove', 'danger')]),
+    s.role === 'admin' && s.status !== 'removed' && roles(s)))));
+}
+
+const period = (days) => (days === 1 ? 'today' : `the last ${days} days`);
+const duration = (seconds) => {
+  if (seconds === null || seconds === undefined) return '-';
+  const minutes = Math.round(seconds / 60);
+  return minutes < 1 ? `${seconds} s` : minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+};
+function figures(r) {
+  const pairs = [['Time online', duration(r.onlineSeconds)], ['Chats answered', r.answered], ['Slow (over 10 min)', r.slow],
+    ['Passed on unanswered', r.missed], ['Average answer time', duration(r.averageSeconds)], ['Longest wait', duration(r.longestSeconds)],
+    ['Waiting now', r.waitingNow], ['Overdue now', r.overdueNow], ['Reminders from you', r.reminders], ['Sign-ins', r.signIns],
+    ['Items added', r.itemsAdded], ['Item edits', r.itemsEdited], ['Items removed', r.itemsRemoved], ['Orders delivered', r.ordersDelivered], ['Payment actions', r.paymentActions]];
+  return h('dl', { class: 'figures' }, pairs.map(([name, value]) => h('div', {}, h('dt', {}, name === 'Reminders from you' && !isOwner() ? 'Reminders received' : name), h('dd', {}, String(value)))));
+}
+
+let periodChosen = 7;
+let timer;
+async function performance() {
+  if (!isOwner()) return go('#/items');
+  const body = h('div');
+  const choose = h('select', { 'aria-label': 'Period', onchange: (e) => { periodChosen = Number(e.target.value); draw(); } },
+    [1, 7, 30].map((d) => h('option', { value: String(d) }, d === 1 ? 'Today' : `Last ${d} days`)));
+  choose.value = String(periodChosen);
+  async function draw() {
+    const data = await api(`/api/admin/performance?days=${periodChosen}`);
+    body.replaceChildren(...[
+      h('p', { class: 'muted' }, data.published ? `Published ${when(data.published.publishedAt)}, covering ${period(data.published.days)}. Each admin sees only their own figures, on their Profile page.` : 'Not published: only you can see this.'),
+      h('div', { class: 'row' }, act('Publish these figures', async () => {
+        if (!confirm('Show each admin their own figures for this period?')) return;
+        await api('/api/admin/performance', { method: 'POST', body: { days: periodChosen } }); await draw();
+      }, ''), data.published && act('Unpublish', async () => { await api('/api/admin/performance', { method: 'DELETE' }); await draw(); })),
+      h('p'),
+      h('ul', { class: 'list' }, data.admins.map((r) => h('li', {}, h('div', { class: 'row' }, avatar(r.id), h('strong', { class: 'grow' }, r.name),
+        h('span', { class: `tag ${r.online ? 'active' : ''}` }, r.online ? 'online' : r.lastSeen ? `last seen ${when(r.lastSeen)}` : 'offline'),
+        h('span', { class: 'tag' }, r.roles.length ? r.roles.join(', ') : 'all roles'), r.viewOnly && h('span', { class: 'tag' }, 'view only')), figures(r)))),
+      !data.admins.length && h('p', {}, 'There are no admins yet.')].filter(Boolean));
+  }
+  show(h('h1', {}, 'Admin performance'), h('p', { class: 'muted' }, 'Updates on its own. "Time online" is time with the admin page open.'), h('div', { class: 'narrow' }, choose), body);
+  onLive = draw;
+  clearInterval(timer);
+  timer = setInterval(() => draw().catch(() => {}), 30000);
+  await draw();
 }
 async function activity() {
   const rows = await api('/api/admin/audit');
   show(h('h1', {}, 'Recent activity'), h('ul', { class: 'list' }, rows.map((a) => h('li', {}, `${when(a.at)} · ${a.actor || 'unknown'} · ${a.action} ${a.target} · ${a.ip}`))));
 }
 
-const routes = { items, item, categories, orders, chats, chat, profile, team, activity };
+const routes = { items, item, categories, orders, chats, chat, profile, team, performance, activity };
 async function route() {
   onLive = () => {};
+  clearInterval(timer);
   const [, first, token] = location.hash.split('/');
   if (first === 'confirm') return confirmRequest(token);
   if (!session.user) { banner.hidden = true; return signedOut(); }
-  const [, name = 'items', arg] = location.hash.split('/');
+  const [, asked, arg] = location.hash.split('/');
   // The main admin can change someone's mode at any time, so ask again on every page.
   const me = await api('/api/admin/me');
   if (!me.user) return start();
   session.user = me.user;
   banner.hidden = !me.user.viewOnly;
-  const links = [['items', 'Items'], ['categories', 'Categories'], ['orders', 'Orders'], ['chats', 'Chats'],
-    ...(session.user.role === 'owner' ? [['team', 'Admins'], ['activity', 'Activity']] : []), ['profile', 'Profile']];
+  const links = [can('items') && ['items', 'Items'], isOwner() && ['categories', 'Categories'], can('delivery', 'payments') && ['orders', 'Orders'], can('chats') && ['chats', 'Chats'],
+    ...(isOwner() ? [['team', 'Admins'], ['performance', 'Performance'], ['activity', 'Activity']] : []), ['profile', 'Profile']].filter(Boolean);
+  const name = asked || links[0][0];
   nav.replaceChildren(...links.map(([r, t]) => h('a', { href: `#/${r}`, 'aria-current': r === name && 'page' }, t)));
-  try { await (Object.hasOwn(routes, name) ? routes[name] : items)(arg); }
+  try { await (Object.hasOwn(routes, name) ? routes[name] : routes[links[0][0]])(arg); }
   catch (e) {
     if (e.status === 401) return start();
     show(h('p', {}, e.message));
