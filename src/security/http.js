@@ -67,8 +67,8 @@ export const limit = (name, max, seconds) => async (req, res, next) => {
 };
 
 // A simple in-memory flood guard per address (cheap: no database work for abusive traffic).
-const buckets = new Map();
 export function floodGuard(max = 1500, windowMs = 60_000) {
+  const buckets = new Map(); // each guard counts on its own
   setInterval(() => buckets.clear(), windowMs).unref();
   return (req, res, next) => {
     const n = (buckets.get(req.ip) || 0) + 1;

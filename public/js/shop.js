@@ -263,7 +263,7 @@ async function cart() {
   const bar = h('div', { class: 'cart-bar' });
   const drawBar = () => {
     const chosen = buyable.filter((i) => picked.has(i.id));
-    bar.replaceChildren(
+    bar.replaceChildren(...[
       h('div', { class: 'row' }, h('strong', { class: 'grow price' }, `Total: ${money(sum(buyable))}`), h('span', { class: 'muted' }, `${buyable.length} ${buyable.length === 1 ? 'item' : 'items'}`)),
       chosen.length > 0 && h('div', { class: 'muted' }, `Selected: ${money(sum(chosen))}`),
       config.payments
@@ -272,7 +272,8 @@ async function cart() {
             chosen.length === 1 ? `Pay for this item: ${money(sum(chosen))}` : `Pay for selected (${chosen.length}): ${money(sum(chosen))}`),
           (chosen.length === 0 || chosen.length < buyable.length) && h('button', { type: 'button', class: chosen.length ? 'ghost' : '', onclick: () => checkout(buyable) },
             `Pay for everything: ${money(sum(buyable))}`))
-        : h('p', { class: 'safety' }, 'M-Pesa payments are not available yet. Send us a message in chat and we will help.'));
+        : h('p', { class: 'safety' }, 'M-Pesa payments are not available yet. Send us a message in chat and we will help.'),
+    ].filter(Boolean)); // leave out the parts that do not apply, or the page shows the word "false"
   };
   const rows = list.map((i) => {
     const box = h('input', { type: 'checkbox', disabled: !i.available, 'aria-label': `Select ${i.title}`,
