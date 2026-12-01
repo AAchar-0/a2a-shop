@@ -171,3 +171,27 @@ CREATE TABLE IF NOT EXISTS audit_log (
   ip       text NOT NULL DEFAULT '',
   at       timestamptz NOT NULL DEFAULT now()
 );
+
+-- Chats take turns among the publishing admins who are online. needs_reply stays on until an admin answers.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                  WHERE table_schema = current_schema() AND table_name = 'threads' AND column_name = 'needs_reply') THEN
+    ALTER TABLE users ADD COLUMN seen_at timestamptz;   -- last sign of life of an admin's open page
+    ALTER TABLE users ADD COLUMN turn_at timestamptz;   -- when this admin was last given a chat
+    ALTER TABLE threads ADD COLUMN assigned_to bigint REFERENCES users;
+    ALTER TABLE threads ADD COLUMN needs_reply boolean NOT NULL DEFAULT false;
+    -- Chats already waiting for an answer when the shop is upgraded.
+    UPDATE threads t SET needs_reply = true FROM messages m WHERE m.id = t.last_id AND (NOT m.from_staff OR m.sender_id IS NULL);
+  END IF;
+END $$;
+-- Private reminders from the main admin to an admin. Customers never see them.
+CREATE TABLE IF NOT EXISTS staff_notes (
+  id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  to_user    bigint NOT NULL REFERENCES users ON DELETE CASCADE,
+  client_id  bigint NOT NULL REFERENCES users ON DELETE CASCADE,
+  body       text NOT NULL,
+  read_at    timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS staff_notes_unread ON staff_notes (to_user, id) WHERE read_at IS NULL;

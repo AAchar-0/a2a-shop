@@ -9,6 +9,7 @@ import { closeOrder, recheck, markRefundDue, postMessage } from '../orders.js';
 import { openStream, publish } from '../events.js';
 import { imageUrl, threadMessages, afterParam } from './shop.js';
 import { getRates } from '../rates.js';
+import { ONLINE_ADMIN, beat, shareOut } from '../turns.js';
 
 export const admin = Router();
 const upload = express.raw({ type: ['image/jpeg', 'image/png', 'image/webp'], limit: '8mb' });
@@ -232,24 +233,76 @@ const customerPrivacy = (req, res, next) => {
 };
 admin.get('/api/admin/threads', staff, customerPrivacy, async (req, res) => {
   res.json(await many(
-    `SELECT t.client_id AS "clientId", u.name, m.body AS last, m.created_at AS at, (t.last_id > t.staff_read_id AND NOT m.from_staff) AS unread
-       FROM threads t JOIN users u ON u.id = t.client_id JOIN messages m ON m.id = t.last_id
+    `SELECT t.client_id AS "clientId", u.name, m.body AS last, m.created_at AS at, (t.last_id > t.staff_read_id AND NOT m.from_staff) AS unread,
+            t.needs_reply AS "needsReply", who.name AS assignee
+       FROM threads t JOIN users u ON u.id = t.client_id JOIN messages m ON m.id = t.last_id LEFT JOIN users who ON who.id = t.assigned_to
       ORDER BY t.last_id DESC LIMIT 100`));
+});
+// Who has this chat, and may this person answer it? The main admin only watches.
+async function turnOf(db, clientId, user) {
+  const { rows: [t] } = await db.query(
+    `SELECT t.assigned_to, t.needs_reply, who.name, coalesce((${ONLINE_ADMIN('who')}), false) AS online
+       FROM threads t LEFT JOIN users who ON who.id = t.assigned_to WHERE t.client_id = $1`, [clientId]);
+  const mine = t?.assigned_to === user.id;
+  return {
+    assignee: t?.name ?? null, needsReply: Boolean(t?.needs_reply), mine, online: Boolean(t?.online),
+    // An admin may answer their own chat, or one that nobody online is looking after.
+    canReply: user.role !== 'owner' && (mine || !t?.online),
+  };
+}
+admin.get('/api/admin/threads/:id/turn', staff, customerPrivacy, async (req, res) => {
+  res.json(await turnOf({ query }, v.id(req.params.id), req.user));
 });
 admin.get('/api/admin/threads/:id', staff, customerPrivacy, async (req, res) => {
   const clientId = v.id(req.params.id);
   const messages = await threadMessages(clientId, afterParam(req.query.after));
-  if (messages.length) await query('UPDATE threads SET staff_read_id = greatest(staff_read_id, $2) WHERE client_id = $1', [clientId, messages.at(-1).id]);
+  // Only the admin whose turn it is clears the "new" mark: others looking changes nothing.
+  if (messages.length) await query('UPDATE threads SET staff_read_id = greatest(staff_read_id, $2) WHERE client_id = $1 AND assigned_to = $3', [clientId, messages.at(-1).id, req.user.id]);
   res.json(messages);
 });
 admin.post('/api/admin/threads/:id', staff, limit('staff-chat', 60, 60), async (req, res) => {
   const clientId = v.id(req.params.id);
+  if (req.user.role === 'owner') throw new v.HttpError(403, 'You are supervising this chat. Only admins reply to customers.');
   if (!(await one(`SELECT 1 FROM users WHERE id = $1 AND kind = 'client'`, [clientId]))) throw new v.HttpError(404, 'Customer not found');
   const body = v.str(req.body.body, 'Message', { min: 1, max: 2000, multiline: true });
-  await tx((db) => postMessage(db, { clientId, senderId: req.user.id, fromStaff: true, body }));
+  await tx(async (db) => {
+    await db.query('INSERT INTO threads (client_id) VALUES ($1) ON CONFLICT DO NOTHING', [clientId]);
+    await db.query('SELECT 1 FROM threads WHERE client_id = $1 FOR UPDATE', [clientId]);
+    const turn = await turnOf(db, clientId, req.user);
+    if (!turn.canReply) throw new v.HttpError(403, `It is ${turn.assignee}'s turn to answer this chat.`);
+    await db.query('UPDATE threads SET assigned_to = $2 WHERE client_id = $1', [clientId, req.user.id]);
+    await postMessage(db, { clientId, senderId: req.user.id, fromStaff: true, body });
+  });
   res.sendStatus(201);
 });
-admin.get('/api/admin/events', staff, openStream);
+// The main admin's private reminder to whoever has the chat.
+admin.post('/api/admin/threads/:id/remind', owner, limit('remind', 30, 600), async (req, res) => {
+  const clientId = v.id(req.params.id);
+  const body = v.str(req.body.body, 'Message', { min: 1, max: 500, multiline: true });
+  const sent = await one(
+    `INSERT INTO staff_notes (to_user, client_id, body)
+     SELECT t.assigned_to, t.client_id, $2 FROM threads t JOIN users u ON u.id = t.assigned_to
+      WHERE t.client_id = $1 AND u.status = 'active' AND NOT u.view_only RETURNING id`, [clientId, body]);
+  if (!sent) throw new v.HttpError(409, 'No admin has this chat yet. It is given out when an admin comes online.');
+  await audit(req, 'chat.reminder_sent', clientId);
+  await publish({ type: 'message', clientId });
+  res.sendStatus(201);
+});
+admin.get('/api/admin/notes', staff, async (req, res) => {
+  res.json(req.user.view_only ? [] : await many(
+    `SELECT n.id, n.body, n.client_id AS "clientId", u.name AS customer, n.created_at AS at
+       FROM staff_notes n JOIN users u ON u.id = n.client_id WHERE n.to_user = $1 AND n.read_at IS NULL ORDER BY n.id LIMIT 20`, [req.user.id]));
+});
+admin.post('/api/admin/notes/:id/read', staff, async (req, res) => {
+  await query('UPDATE staff_notes SET read_at = now() WHERE id = $1 AND to_user = $2', [v.id(req.params.id), req.user.id]);
+  res.sendStatus(204);
+});
+// The live connection doubles as the "I am online" signal.
+admin.get('/api/admin/events', staff, async (req, res) => {
+  await beat(req.user.id);
+  openStream(req, res, () => beat(req.user.id).catch((e) => console.error('online signal:', e.message)));
+  shareOut().catch((e) => console.error('chat turns:', e.message));
+});
 
 // ---------- main admin only ----------
 admin.get('/api/admin/staff', owner, async (req, res) => {

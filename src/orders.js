@@ -6,6 +6,7 @@ import { HttpError } from './security/validate.js';
 import { randomToken } from './security/crypto.js';
 import { stkPush, stkQuery } from './mpesa.js';
 import { publish } from './events.js';
+import { giveTurn } from './turns.js';
 
 export const VISIBLE = (a = 'i') => `${a}.status = 'published' AND (${a}.sold_out_at IS NULL OR ${a}.sold_out_at > now() - make_interval(days => ${Number(config.soldOutDays)}))`;
 
@@ -18,7 +19,11 @@ export async function postMessage(db, { clientId, senderId = null, fromStaff, bo
   const { rows } = await db.query(
     `INSERT INTO messages (client_id, sender_id, from_staff, item_id, body) VALUES ($1,$2,$3,$4,$5) RETURNING id`,
     [clientId, senderId, fromStaff, itemId, body]);
-  await db.query('UPDATE threads SET last_id = $2 WHERE client_id = $1', [clientId, rows[0].id]);
+  // Only an admin's own message answers a chat. Automatic shop messages promise a follow-up, so they wait too.
+  const waiting = !(fromStaff && senderId);
+  await db.query('UPDATE threads SET last_id = $2, needs_reply = $3 WHERE client_id = $1', [clientId, rows[0].id, waiting]);
+  if (waiting) await giveTurn(db, clientId);
+  else await db.query('UPDATE staff_notes SET read_at = now() WHERE client_id = $1 AND to_user = $2 AND read_at IS NULL', [clientId, senderId]);
   await publish({ type: 'message', clientId }, db);
   return rows[0].id;
 }

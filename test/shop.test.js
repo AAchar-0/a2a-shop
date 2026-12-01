@@ -459,6 +459,73 @@ test('people stay signed in for days; admins for less than customers', async () 
   assert.match(r.headers.getSetCookie().join(), /Max-Age=7776000/); // 90 days
 });
 
+test('chats take turns among online admins; the main admin watches and sends reminders but never replies', async () => {
+  const { shareOut } = await import('../src/turns.js');
+  await app.db.query('DELETE FROM rate_limits');
+  const staffMember = async (name) => {
+    const email = `${name}@example.com`;
+    await browser(app.base).post('/api/admin/auth/request', { email, name, password: PASS });
+    const { id } = await one('SELECT id FROM users WHERE email = $1', [email]);
+    await confirm(email);
+    await owner.post(`/api/admin/staff/${id}/approve`);
+    const b = browser(app.base);
+    await enrol(b, email);
+    return { b, id };
+  };
+  const shopper = async (name) => {
+    const b = browser(app.base);
+    await b.post('/api/auth/register', { email: `${name}@example.com`, name, password: PASS });
+    await b.post('/api/auth/login', { email: `${name}@example.com`, password: PASS });
+    return { b, id: (await b.get('/api/me')).data.user.id };
+  };
+  const kim = await staffMember('kim');
+  const lee = await staffMember('lee');
+  const ownerId = (await one(`SELECT id FROM users WHERE email = 'boss@example.com'`)).id;
+  // The main admin and kim and lee are online; nobody else is.
+  const online = (...ids) => app.db.query(`UPDATE users SET seen_at = CASE WHEN id = ANY($1) THEN now() END WHERE kind = 'staff'`, [ids]);
+  await online(ownerId, kim.id, lee.id);
+  const holder = async (clientId) => (await one('SELECT assigned_to FROM threads WHERE client_id = $1', [clientId])).assigned_to;
+  const people = [];
+  for (const name of ['pat', 'quin', 'rae', 'sam']) {
+    const person = await shopper(name);
+    await person.b.post('/api/chat', { body: 'Is this still available?' });
+    people.push(person);
+  }
+  const turns = [];
+  for (const person of people) turns.push(await holder(person.id));
+  assert.deepEqual(turns, [kim.id, lee.id, kim.id, lee.id]);
+  const [pat] = people;
+  await pat.b.post('/api/chat', { body: 'Hello?' });
+  assert.equal(await holder(pat.id), kim.id, 'a chat stays with its admin');
+
+  // Supervising: reading is allowed and changes nothing; replying is not.
+  assert.equal((await owner.get(`/api/admin/threads/${pat.id}`)).status, 200);
+  const row = (await owner.get('/api/admin/threads')).data.find((t) => t.clientId === pat.id);
+  assert.deepEqual([row.needsReply, row.assignee, row.unread], [true, 'kim', true]);
+  assert.equal((await owner.post(`/api/admin/threads/${pat.id}`, { body: 'Hi' })).status, 403);
+  assert.equal((await lee.b.post(`/api/admin/threads/${pat.id}`, { body: 'Hi' })).status, 403, 'not their turn');
+  assert.equal((await lee.b.post(`/api/admin/threads/${pat.id}/remind`, { body: 'x' })).status, 403, 'only the main admin reminds');
+
+  assert.equal((await owner.post(`/api/admin/threads/${pat.id}/remind`, { body: 'Please answer Pat' })).status, 201);
+  assert.equal((await kim.b.get('/api/admin/notes')).data[0].body, 'Please answer Pat');
+  assert.equal((await lee.b.get('/api/admin/notes')).data.length, 0);
+  assert.ok(!(await pat.b.get('/api/chat')).data.some((m) => m.body === 'Please answer Pat'), 'customers never see it');
+
+  assert.equal((await kim.b.post(`/api/admin/threads/${pat.id}`, { body: 'Yes it is' })).status, 201);
+  assert.equal((await kim.b.get(`/api/admin/threads/${pat.id}/turn`)).data.needsReply, false);
+  assert.equal((await kim.b.get('/api/admin/notes')).data.length, 0, 'answering clears the reminder');
+
+  // kim goes offline: unanswered chats move to lee; with nobody online they wait without a name.
+  await online(ownerId, lee.id);
+  await shareOut();
+  assert.equal(await holder(people[2].id), lee.id);
+  assert.equal(await holder(pat.id), kim.id, 'answered chats are left alone');
+  await online(ownerId);
+  await shareOut();
+  assert.equal(await holder(people[2].id), null);
+  assert.equal((await owner.post(`/api/admin/threads/${people[2].id}/remind`, { body: 'x' })).status, 409);
+});
+
 test('live streams: sign-out signals do not crash the server, and do not keep an idle admin signed in', async () => {
   await app.db.query(`UPDATE sessions SET last_seen = now() - interval '6 days 23 hours 59 minutes' WHERE user_id IN (SELECT id FROM users WHERE kind = 'staff')`);
   const abort = new AbortController();

@@ -7,6 +7,18 @@ let live;
 let onLive = () => {};
 const banner = h('p', { class: 'safety mode', hidden: true }, 'View only mode: you can look at everything, but you cannot publish or change the live shop.');
 view.before(banner);
+// Reminders from the main admin, shown on every page until acknowledged.
+const notes = h('div', { class: 'notes' });
+view.before(notes);
+async function drawNotes() {
+  const list = session.user && session.user.role !== 'owner' ? await api('/api/admin/notes').catch(() => []) : [];
+  notes.replaceChildren(...list.map((n) => h('div', { class: 'note', role: 'alert' },
+    h('strong', {}, `Main admin, about ${n.customer}: `), h('span', { class: 'pre' }, n.body),
+    h('div', { class: 'row' }, h('a', { class: 'button ghost', href: `#/chat/${n.clientId}` }, 'Open chat'),
+      act('Got it', async () => { await api(`/api/admin/notes/${n.id}/read`, { method: 'POST' }); await drawNotes(); })))));
+}
+// A red mark for a chat that is waiting, naming whoever should answer it.
+const needsReply = (c) => c.needsReply && h('span', { class: 'tag urgent' }, `Needs reply: ${c.assignee || 'no admin online'}`);
 const show = (...els) => view.replaceChildren(...els.filter(Boolean));
 const go = (hash) => { if (location.hash === hash) route(); else location.hash = hash; };
 
@@ -206,8 +218,12 @@ async function orders() {
 async function chats() {
   const draw = async () => {
     const rows = await api('/api/admin/threads');
-    show(h('h1', {}, 'Customer chats'), h('ul', { class: 'list' }, rows.map((t) => h('li', { class: 'row' }, avatar(t.clientId),
-      h('a', { class: 'grow', href: `#/chat/${t.clientId}` }, `${t.name}: ${t.last.slice(0, 90)}`), t.unread && h('span', { class: 'tag' }, 'new'), h('span', { class: 'muted' }, when(t.at))))));
+    show(h('h1', {}, 'Customer chats'),
+      h('p', { class: 'muted' }, session.user.role === 'owner' ? 'You are supervising: you can read chats and remind admins, but only admins reply to customers.'
+        : 'New chats take turns among the admins who are online.'),
+      h('ul', { class: 'list' }, rows.map((t) => h('li', { class: 'row' }, avatar(t.clientId),
+        h('a', { class: 'grow', href: `#/chat/${t.clientId}` }, `${t.name}: ${t.last.slice(0, 90)}`), t.unread && h('span', { class: 'tag' }, 'new'),
+        needsReply(t) || (t.assignee && h('span', { class: 'muted' }, `With ${t.assignee}`)), h('span', { class: 'muted' }, when(t.at))))));
   };
   onLive = draw;
   await draw();
@@ -215,11 +231,29 @@ async function chats() {
 async function chat(clientId) {
   if (!/^\d+$/.test(clientId)) return go('#/chats');
   const { box, refresh } = chatBox(`/api/admin/threads/${clientId}`, true);
-  show(h('h1', {}, 'Chat'), box, form(field('Reply', 'body', { tag: 'textarea', required: true, maxlength: '2000' }), 'Send', async (f, el) => {
-    await api(`/api/admin/threads/${clientId}`, { method: 'POST', body: f }); el.reset(); await refresh();
-  }));
-  onLive = refresh;
-  await refresh();
+  const isOwner = session.user.role === 'owner';
+  const status = h('div', { class: 'row', 'aria-live': 'polite' });
+  // The forms are made once and only hidden or shown, so live updates never wipe what is being typed.
+  const reply = form(field('Reply', 'body', { tag: 'textarea', required: true, maxlength: '2000' }), 'Send', async (f, el) => {
+    await api(`/api/admin/threads/${clientId}`, { method: 'POST', body: f }); el.reset(); await update();
+  });
+  const sent = h('p', { class: 'muted' });
+  const remind = form(field('Message to the admin (the customer cannot see this)', 'body', { tag: 'textarea', required: true, maxlength: '500', value: 'Please reply to this chat.' }), 'Send to admin', async (f) => {
+    await api(`/api/admin/threads/${clientId}/remind`, { method: 'POST', body: f }); sent.textContent = 'Sent. They will see it on their admin page.';
+  });
+  reply.hidden = true;
+  remind.hidden = true;
+  async function update() {
+    await refresh();
+    const turn = await api(`/api/admin/threads/${clientId}/turn`);
+    status.replaceChildren(...[needsReply(turn), turn.assignee && h('span', { class: 'muted' }, turn.mine ? 'This chat is yours.' : `With ${turn.assignee}${turn.online ? '' : ' (offline)'}.`),
+      !isOwner && !turn.canReply && h('span', { class: 'muted' }, 'You can read it, but it is not your turn.')].filter(Boolean));
+    reply.hidden = !turn.canReply;
+    remind.hidden = !(isOwner && turn.assignee);
+  }
+  show(h('h1', {}, 'Chat'), status, box, reply, remind, isOwner && sent);
+  onLive = update;
+  await update();
 }
 
 function profile() {
@@ -282,10 +316,12 @@ async function start() {
   session.user = me.user && !me.setupRequired ? me.user : null;
   live?.close();
   document.querySelector('header .home').hidden = !session.user;
+  await drawNotes();
   if (me.user && me.setupRequired) { nav.replaceChildren(); return setupTwoStep(); }
   if (session.user) {
     live = new EventSource('/api/admin/events');
-    live.onmessage = () => onLive();
+    live.onmessage = () => { onLive(); drawNotes(); };
+    live.onopen = () => { onLive(); drawNotes(); };
   }
   return route();
 }

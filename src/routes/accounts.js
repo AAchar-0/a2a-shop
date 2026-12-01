@@ -11,6 +11,7 @@ import * as v from '../security/validate.js';
 import { avatarImage } from '../images.js';
 import { sendMail } from '../mailer.js';
 import { publish } from '../events.js';
+import { goOffline } from '../turns.js';
 
 export const accounts = Router();
 const upload = express.raw({ type: ['image/jpeg', 'image/png', 'image/webp'], limit: '5mb' });
@@ -182,7 +183,11 @@ accounts.post('/api/admin/auth/login', async (req, res) => {
   res.json({ user: publicUser(user), csrf, setupRequired: !user.totp_enabled });
 });
 
-accounts.post('/api/admin/auth/logout', staffSetup, async (req, res) => { await endSession(req, res, 'staff'); res.sendStatus(204); });
+accounts.post('/api/admin/auth/logout', staffSetup, async (req, res) => {
+  await endSession(req, res, 'staff');
+  await goOffline(req.user.id); // no more chats for someone who signed out
+  res.sendStatus(204);
+});
 
 accounts.get('/api/admin/me', async (req, res) => {
   const u = await findSession(req, 'staff');

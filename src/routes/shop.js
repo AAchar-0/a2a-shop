@@ -159,7 +159,7 @@ shop.post('/api/chat', client, limit('chat', 20, 60), async (req, res) => {
   await tx((db) => postMessage(db, { clientId: req.user.id, senderId: req.user.id, fromStaff: false, body, itemId }));
   res.sendStatus(201);
 });
-shop.get('/api/events', client, openStream);
+shop.get('/api/events', client, (req, res) => openStream(req, res));
 
 // ---------- Safaricom calls this ----------
 export const mpesaCallback = Router();

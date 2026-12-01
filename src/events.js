@@ -36,7 +36,7 @@ export async function stopListener() {
   await listener?.end();
 }
 
-export function openStream(req, res) {
+export function openStream(req, res, onPing) {
   const mine = [...streams].filter((s) => s.userId === req.user.id);
   if (mine.length >= 4) close(mine[0]); // limit open tabs per person
   res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' });
@@ -44,7 +44,7 @@ export function openStream(req, res) {
   const stream = { res, userId: req.user.id, kind: req.user.kind };
   streams.add(stream);
   // Close after a few minutes; the browser reconnects and its session is checked again.
-  const ping = setInterval(() => { if (!res.writableEnded) res.write(': ping\n\n'); }, 25_000);
+  const ping = setInterval(() => { if (!res.writableEnded) { res.write(': ping\n\n'); onPing?.(); } }, 25_000);
   const end = setTimeout(() => close(stream), 5 * 60_000);
   res.on('error', () => streams.delete(stream));
   res.on('close', () => { clearInterval(ping); clearTimeout(end); streams.delete(stream); });
