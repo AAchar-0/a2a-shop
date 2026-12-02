@@ -162,7 +162,8 @@ code{background:var(--second-soft);border-radius:6px;padding:.1rem .35rem;overfl
 footer{height:var(--foot);display:flex;align-items:center;justify-content:center;white-space:nowrap;overflow:hidden;margin:0;padding:0 .5rem;border-top:1px solid var(--line);font-size:.8rem;color:var(--muted)}
 footer a{padding:.5rem .25rem}
 .tab{position:relative;flex:1;min-width:0;max-width:6.5rem;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;gap:.1rem;height:100%;padding:.2rem 0 .25rem;border:0;border-radius:0;background:transparent;color:var(--muted);font-size:.68rem;font-weight:600;text-decoration:none}
-.tab:hover{filter:none;background:transparent}
+.tab{-webkit-tap-highlight-color:transparent}
+.tab:hover,.tab:active,.tab:focus{filter:none;background:transparent}
 .tab[aria-current="page"]{color:var(--link)}
 /* The chosen tab: a small rounded square resting on the footer's top line, narrower than the tab itself. */
 .tab[aria-current="page"]::before{content:"";position:absolute;left:.7rem;right:.7rem;top:.15rem;bottom:0;background:var(--accent-soft);border-radius:10px 10px 0 0}
