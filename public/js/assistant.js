@@ -1,5 +1,5 @@
 // The assistant with the cat face. The conversation lives only on this page and is gone when it is closed.
-import { h, api, setAskTab } from './lib.js';
+import { h, api, setAskTab, setAskShown } from './lib.js';
 
 export async function startAssistant() {
   const state = await api('/api/assistant').catch(() => null);
@@ -41,6 +41,7 @@ export async function startAssistant() {
     h('img', { src: '/img/cat.svg', alt: '' }));
   function open(yes) {
     panel.hidden = !yes;
+    setAskShown(yes);
     bubble.hidden = true;
     if (!yes) return;
     if (!log.children.length) say('Hello. What are you looking for?', false);
@@ -48,7 +49,7 @@ export async function startAssistant() {
   }
   // Always visible under the cat, even after the speech bubble has gone.
   const hint = h('button', { type: 'button', class: 'assistant-hint', onclick: () => open(true) }, "Can't find what you're looking for? Let me help");
-  window.addEventListener('hashchange', () => { panel.hidden = true; }); // out of the way on a new page
+  window.addEventListener('hashchange', () => { panel.hidden = true; setAskShown(false); }); // out of the way on a new page
   bubble.textContent = state.offHours ? 'It is off hours. I can help you: ask the assistant.' : 'Ask the assistant for help';
   document.body.append(h('div', { class: 'assistant' }, panel, bubble, cat, hint));
   setAskTab(() => open(panel.hidden)); // on phones the cat lives in the bottom bar

@@ -25,9 +25,9 @@ nav:empty{display:none}
 nav a{color:var(--ink);text-decoration:none;padding:.4rem .65rem;border-radius:8px}
 nav a[aria-current="page"]{background:var(--accent-soft)}
 [data-theme-toggle]{order:7}
-.n-share{order:1}.n-auth{order:2}.n-cart{order:2}.n-chat{order:3}.n-orders{order:4}.bell{order:5}.n-profile{order:6}
+.n-cart{order:1}.n-auth{order:1}.n-chat{order:2}.n-orders{order:3}.bell{order:4}.n-share{order:5}.n-profile{order:6}
 .menu-btn,.theme-row,.tabbar{display:none}
-@media(min-width:901px){.menu,.menu[hidden]{display:contents}nav{display:contents}.bell-panel{right:3.5rem}.mobile-only{display:none!important}.bar>[data-theme-toggle]{border:0;border-radius:8px;width:2.2rem;height:2.2rem}.bar>[data-theme-toggle] svg{width:1.35rem;height:1.35rem}}
+@media(min-width:901px){.menu,.menu[hidden]{display:contents}nav{display:contents}.bell-panel{right:3.5rem}.mobile-only{display:none!important}.bar>[data-theme-toggle]{display:flex;flex-direction:column;align-items:center;gap:.1rem;border:0;border-radius:8px;width:auto;height:auto;padding:.2rem .5rem}.bar>[data-theme-toggle] svg{width:1.35rem;height:1.35rem}.bar>[data-theme-toggle]::after{content:"\00a0";font-size:.68rem;line-height:1.2}}
 
 @media(max-width:900px){
   .bar{flex-wrap:nowrap;gap:.4rem;padding:.4rem .75rem}
@@ -36,7 +36,7 @@ nav a[aria-current="page"]{background:var(--accent-soft)}
   :root{--tabs:3.2rem}
   .menu-btn{order:3;display:grid;place-items:center;flex:none;width:2.5rem;height:2.5rem;padding:0;border:0;border-radius:8px;background:transparent;color:var(--ink)}
   .menu-btn:hover{filter:none;background:var(--accent-soft)}
-  .bell{order:2;width:2.5rem;height:2.5rem;padding:0;border-radius:8px}
+  .bell{order:2;width:2.5rem;height:2.5rem;padding:0;border-radius:8px;justify-content:center}
   .bell .nav-label,.n-cart{display:none}
   .bell .nav-icon svg{width:1.5rem;height:1.5rem}
   .menu-btn svg{display:block;width:1.5rem;height:1.5rem}
@@ -49,7 +49,8 @@ nav a[aria-current="page"]{background:var(--accent-soft)}
   .menu nav a{padding:.65rem .75rem}
   .menu nav .nav-item{flex-direction:row;justify-content:flex-start;gap:.75rem;font-size:1rem;font-weight:400;width:100%;padding:.65rem .75rem}
   .menu nav .nav-item .nav-label{white-space:normal}
-  .menu nav .profile-link,.menu nav .cart-link{display:none}
+  .menu nav .profile-link,.menu nav .cart-link,.menu nav .n-cart{display:none}
+  .menu nav>*{order:0}
   /* The header's bottom border is the scroll progress bar. */
   header{border-bottom-color:var(--line)}
   header::after{content:"";position:absolute;left:0;bottom:-3px;width:100%;height:3px;background:var(--thumb);transform-origin:left center;transform:scaleX(var(--scroll-progress,0));will-change:transform;pointer-events:none}
@@ -164,7 +165,8 @@ footer a{padding:.5rem .25rem}
 .tab:hover{filter:none;background:transparent}
 .tab[aria-current="page"]{color:var(--link)}
 /* The chosen tab: a small rounded square resting on the footer's top line, narrower than the tab itself. */
-.tab[aria-current="page"]::before{content:"";position:absolute;left:.7rem;right:.7rem;top:.15rem;bottom:0;background:var(--accent-soft);border-radius:10px 10px 0 0;z-index:-1}
+.tab[aria-current="page"]::before{content:"";position:absolute;left:.7rem;right:.7rem;top:.15rem;bottom:0;background:var(--accent-soft);border-radius:10px 10px 0 0}
+.tab-label{position:relative}
 .tab-icon,.nav-icon{position:relative;display:grid;place-items:center}
 .tab-icon{width:1.5rem;height:1.5rem}
 .tab-icon svg,.tab-icon img{width:1.35rem;height:1.35rem}
@@ -176,7 +178,7 @@ footer a{padding:.5rem .25rem}
 .nav-item[aria-current="page"]{background:var(--accent-soft)}
 .nav-item svg{display:block;width:1.35rem;height:1.35rem}
 .nav-item .avatar{width:1.4rem;height:1.4rem}
-.nav-item .nav-label{max-width:6rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.nav-item .nav-label{line-height:1.2;max-width:6rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .tab-label{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .tab-badge{position:absolute;top:-.25rem;right:-.6rem;min-width:1.05rem;height:1.05rem;padding:0 .25rem;border-radius:1rem;background:var(--second);color:var(--on);font-size:.62rem;line-height:1.05rem;text-align:center}
 .nav-act{display:block;width:100%;text-align:left;background:transparent;border:0;border-radius:8px;padding:.65rem .75rem;color:var(--ink);font-weight:400}

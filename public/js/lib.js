@@ -52,11 +52,15 @@ export function navItem({ href, onclick, icon: ic, label, cls = '', badge = 0, c
     h('span', { class: 'nav-icon' }, ic, badge ? h('span', { class: 'tab-badge' }, String(badge)) : null), h('span', { class: 'nav-label' }, label));
 }
 export const tabName = (name) => String(name || '').split(/\s+/).filter(Boolean).sort((a, b) => a.length - b.length)[0] || 'Profile';
+let askShown = false; // the assistant's panel is open
+// While the assistant is open, its tab is the chosen one, whatever page is underneath.
+export function setAskShown(yes) { askShown = yes; markTabs(); }
 function markTabs() {
   const here = location.hash.replace(/^#/, '');
-  document.querySelectorAll('#tabbar .tab').forEach((el, i) => {
+  document.querySelectorAll('#tabbar .tab').forEach((el) => {
     const t = el.__tab;
-    if (t?.match && t.match(here)) el.setAttribute('aria-current', 'page'); else el.removeAttribute('aria-current');
+    const chosen = askShown ? t?.id === 'ask-ai' : Boolean(t?.match && t.match(here));
+    if (chosen) el.setAttribute('aria-current', 'page'); else el.removeAttribute('aria-current');
   });
 }
 function drawTabs() {

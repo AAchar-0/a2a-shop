@@ -52,7 +52,7 @@ async function drawNav() {
   } });
   if (!session.user) {
     tabs(0); bell.show(false);
-    return nav.replaceChildren(share, h('a', { href: '#/login', class: 'n-auth', 'aria-current': here.startsWith('#/login') && 'page' }, 'Sign in'), h('a', { href: '#/register', class: 'n-auth', 'aria-current': here.startsWith('#/register') && 'page' }, 'Create account'));
+    return nav.replaceChildren(h('a', { href: '#/login', class: 'n-auth', 'aria-current': here.startsWith('#/login') && 'page' }, 'Sign in'), h('a', { href: '#/register', class: 'n-auth', 'aria-current': here.startsWith('#/register') && 'page' }, 'Create account'), share);
   }
   bell.show(true);
   const { unread } = await api('/api/chat/unread').catch(() => ({ unread: 0 }));
@@ -60,12 +60,13 @@ async function drawNav() {
   tabs(cart.length);
   // On phones the cart and the profile are in the bar at the bottom, so they are hidden in the drop-down.
   const out = h('button', { type: 'button', class: 'nav-act mobile-only danger-text', onclick: async () => { await api('/api/auth/logout', { method: 'POST' }); await refreshMe(); go('#/'); drawNav(); } }, 'Sign out');
-  nav.replaceChildren(share,
+  // Drop-down on phones: Chat, My orders, Share, Sign out (the cart and the profile are in the bottom bar).
+  nav.replaceChildren(
     navItem({ href: '#/cart', icon: icon('cart'), label: 'Cart', cls: 'n-cart', badge: cart.length, current: here.startsWith('#/cart') }),
     navItem({ href: '#/chat', icon: icon('chat'), label: 'Chat', cls: 'n-chat', badge: unread, current: here.startsWith('#/chat') }),
     navItem({ href: '#/orders', icon: icon('basket'), label: 'My orders', cls: 'n-orders', current: here.startsWith('#/orders') }),
     navItem({ href: '#/account', icon: profileIcon(session.user), label: tabName(session.user.name), cls: 'n-profile profile-link', current: here.startsWith('#/account') }),
-    out);
+    share, out);
 }
 
 // The normal price struck through next to the offer price, when this customer has an offer on the item.
