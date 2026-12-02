@@ -320,4 +320,16 @@ BEGIN
     ALTER TABLE orders ADD COLUMN list_kes int;
   END IF;
 END $$;
+-- Delivery confirmation: the deliverer taps "I have arrived", the customer gets a code, the deliverer types it in.
+-- The code is worked out from deliver_nonce (never stored). phone is the deliverer's number shown to the customer.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                  WHERE table_schema = current_schema() AND table_name = 'orders' AND column_name = 'arrived_at') THEN
+    ALTER TABLE orders ADD COLUMN arrived_at timestamptz;
+    ALTER TABLE orders ADD COLUMN deliver_nonce text;
+    ALTER TABLE orders ADD COLUMN deliver_tries int NOT NULL DEFAULT 0;
+    ALTER TABLE users ADD COLUMN contact_phone text;
+  END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS orders_offer ON orders (user_id, offer_id) WHERE offer_id IS NOT NULL;

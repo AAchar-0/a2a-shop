@@ -1,5 +1,5 @@
 // The customer side. The part of the address after "#" chooses the page.
-import { h, api, session, money, when, form, field, act, avatar, footer, chatBox, codeField, foreign, SIGNS, ratesCredit, locationLinks, icon, tabbar, tabName, mapBox, navItem, profileIcon } from './lib.js';
+import { h, api, session, money, when, ago, codeDigits, form, field, act, avatar, footer, chatBox, codeField, foreign, SIGNS, ratesCredit, locationLinks, icon, tabbar, tabName, mapBox, navItem, profileIcon } from './lib.js';
 import { createBell } from './bell.js';
 import { priceWith } from './offers.js';
 import { startAssistant } from './assistant.js';
@@ -387,7 +387,10 @@ async function track(ref) {
     const last = list.map(([, done]) => done).lastIndexOf(true); // the step the order is at now
     steps.replaceChildren(...list.map(([text, done], i) => h('li', { class: done ? 'done' : '', 'aria-current': i === last && at < 4 ? 'step' : false }, `${done ? '✓ ' : ''}${text}`)));
     where.replaceChildren(...[h('p', {}, h('strong', {}, t.title), ` · ${t.ref}`),
-      t.dispatch === 'out' && (t.courier ? [h('p', { class: 'muted' }, `Your deliverer's live location, updated ${when(t.courier.at)}.`),
+      t.deliveryCode && [h('div', { class: 'panel' }, h('h2', {}, 'Your delivery code'), codeDigits(t.deliveryCode),
+        h('p', { class: 'warn' }, 'Only give this code to the rider once you have seen your order. Never share it before.'))],
+      t.dispatch === 'out' && t.delivererPhone && h('p', {}, 'Call your deliverer: ', h('a', { href: `tel:+${t.delivererPhone}` }, `0${t.delivererPhone.slice(3)}`)),
+      t.dispatch === 'out' && (t.courier ? [h('p', { class: 'muted' }, `Your deliverer's live location, last seen ${ago(t.courier.at)}.`),
         mapBox(t.courier.lat, t.courier.lon, t.destination ? [t.destination] : [])] : h('p', { class: 'muted' }, 'Waiting for your deliverer\'s location.')),
       !['out', 'delivered'].includes(t.dispatch) && h('p', {}, 'You will be notified when your order leaves the store. ', h('a', { href: '#/chat' }, 'Chat with the shop')),
     ].flat().filter(Boolean));

@@ -1,5 +1,5 @@
 // The admin side. The server checks every action; hiding a button here is only for convenience.
-import { h, api, session, money, when, form, field, act, avatar, footer, chatBox, codeField, foreign, SIGNS, ratesCredit, locationLinks, icon, tabbar, tabName, mapBox, codeDigits, navItem, profileIcon } from './lib.js';
+import { h, api, session, money, when, ago, form, field, act, avatar, footer, chatBox, codeField, foreign, SIGNS, ratesCredit, locationLinks, icon, tabbar, tabName, mapBox, codeDigits, navItem, profileIcon } from './lib.js';
 import { createBell } from './bell.js';
 
 const view = document.getElementById('view');
@@ -264,7 +264,10 @@ async function orders() {
 }
 
 // ---- Deliverers: live location, orders to take, the handover code, chat with the customer ----
-const duty = { watch: null, timer: null, last: null, error: '' };
+const duty = { watch: null, timer: null, last: null, error: '', wake: null };
+// Keeps the screen awake while the page is open. A website cannot track once the page is closed or the screen is off.
+async function keepAwake() { try { duty.wake = await navigator.wakeLock?.request('screen'); } catch { /* not supported or refused */ } }
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && duty.watch !== null) keepAwake(); });
 const sendPosition = () => { if (duty.last) api('/api/admin/courier/location', { method: 'POST', body: duty.last }).catch(() => {}); };
 function dutyOn() {
   return new Promise((resolve) => {
@@ -274,7 +277,7 @@ function dutyOn() {
       duty.last = { lat: Number(coords.latitude.toFixed(6)), lon: Number(coords.longitude.toFixed(6)) };
       duty.error = '';
       sendPosition();
-      if (first) { first = false; duty.timer = setInterval(sendPosition, 30000); resolve(true); }
+      if (first) { first = false; duty.timer = setInterval(sendPosition, 30000); keepAwake(); resolve(true); }
     }, () => { duty.error = 'Allow location for this site in your browser, then try again.'; if (first) { first = false; dutyOff(false); resolve(false); } },
     { enableHighAccuracy: true, maximumAge: 10000, timeout: 20000 });
   });
@@ -282,8 +285,27 @@ function dutyOn() {
 async function dutyOff(tell = true) {
   if (duty.watch !== null) navigator.geolocation.clearWatch(duty.watch);
   clearInterval(duty.timer);
+  duty.wake?.release().catch(() => {}); duty.wake = null;
   duty.watch = duty.timer = duty.last = null;
   if (tell) await api('/api/admin/courier/off', { method: 'POST' }).catch(() => {});
+}
+
+// The pop-up where the deliverer types the code the customer reads out. It sends itself on the last character.
+function askCustomerCode(o, done) {
+  const dialog = h('dialog', { class: 'popup', 'aria-label': 'Customer\'s code' });
+  const close = () => { dialog.close(); dialog.remove(); };
+  dialog.append(h('h2', {}, 'Input customer\'s code here'),
+    h('p', { class: 'muted' }, `The customer was sent a code for ${o.ref}. They give it to you once they have seen their order.`),
+    form(codeField('Customer\'s code', 6), 'Verify', async (f) => {
+      await api(`/api/admin/courier/orders/${o.id}/delivered`, { method: 'POST', body: { code: f.code } });
+      close();
+      await done();
+    }),
+    h('button', { type: 'button', class: 'ghost', onclick: close }, 'Cancel'));
+  dialog.addEventListener('cancel', () => dialog.remove());
+  document.body.append(dialog);
+  dialog.showModal();
+  dialog.querySelector('input[name="code"]').focus();
 }
 
 async function deliveries() {
@@ -309,7 +331,11 @@ async function deliveries() {
         form([field('Message', 'body', { tag: 'textarea', required: true, maxlength: '500' })], 'Send', async (f, el) => {
           await api(`/api/admin/courier/orders/${o.id}/chat`, { method: 'POST', body: f }); el.reset(); await ui.refresh();
         })),
-      act('Mark delivered', async () => { if (confirm('Has the customer received it?')) { await api(`/api/admin/courier/orders/${o.id}/delivered`, { method: 'POST' }); await draw(true); } }, ''));
+      act(o.arrived ? 'Enter customer\'s code' : 'Deliver product', async () => {
+        if (!o.arrived) await api(`/api/admin/courier/orders/${o.id}/arrived`, { method: 'POST' }); // the customer now gets the code
+        askCustomerCode(o, () => draw(true));
+        if (!o.arrived) await draw(true);
+      }, ''));
     }
     return h('li', {}, ...parts, h('div', {}, h('span', { class: 'tag' }, DISPATCH[o.dispatch])), details, ...extra);
   };
@@ -323,9 +349,13 @@ async function deliveries() {
     const live = duty.watch !== null;
     box.replaceChildren(
       h('div', { class: 'panel' }, h('h2', {}, live ? 'Your live location is on' : 'Your live location is off'),
-        h('p', { class: 'muted' }, live ? 'The shop can see where you are while this page stays open.' : 'Turn it on to see ready orders and to get the handover code. The shop and your supervisors can see it while it is on.'),
+        h('p', { class: 'muted' }, live ? 'The shop can see where you are while this page stays open. Keep this page open and your screen on: when the page is closed or the screen is off, your phone stops sharing and you show as offline.' : 'Turn it on to see ready orders and to get the handover code. The shop and your supervisors can see it while it is on.'),
         duty.error && h('p', { class: 'error' }, duty.error),
         live ? act('Turn off', async () => { await dutyOff(); await draw(true); }) : act('Turn on live location', async () => { await dutyOn(); await draw(true); }, '')),
+      h('div', { class: 'panel' }, h('h2', {}, 'Your phone number'), h('p', { class: 'muted' }, 'Customers see this number while their order is with you, so they can call you. Yours is never shown to anyone else.'),
+        form([field('Phone number', 'phone', { type: 'tel', required: true, value: j.phone ? `0${j.phone.slice(3)}` : '' })], 'Save', async (f) => {
+          await api('/api/admin/courier/phone', { method: 'POST', body: f }); await draw(true);
+        })),
       h('h2', {}, `My orders (${j.mine.length} of ${j.max})`),
       j.mine.length ? h('ul', { class: 'list' }, j.mine.map((o) => jobCard(o, true))) : h('p', { class: 'muted' }, 'Nothing assigned to you.'),
       h('h2', {}, 'Ready to take'),
@@ -343,9 +373,9 @@ async function tracking() {
     const t = await api('/api/admin/tracking');
     const court = h('ul', { class: 'list' }, t.couriers.length ? t.couriers.map((c) => h('li', {},
       h('div', { class: 'row' }, h('strong', { class: 'grow' }, c.name), h('span', { class: 'tag' }, c.onDuty ? 'Location on' : 'Offline'), h('span', { class: 'muted' }, `${c.jobs} carrying`)),
-      c.onDuty && c.lat !== null ? [h('div', { class: 'muted' }, `Updated ${when(c.locatedAt)}`), locationLinks(c.lat, c.lon),
+      c.onDuty && c.lat !== null ? [h('div', { class: 'muted' }, `Updated ${ago(c.locatedAt)}`), locationLinks(c.lat, c.lon),
         h('details', { ontoggle: (e) => { if (e.target.open && !e.target.dataset.done) { e.target.dataset.done = '1'; e.target.append(mapBox(c.lat, c.lon)); } } }, h('summary', {}, 'Show on a map'))]
-        : h('div', { class: 'muted' }, c.locatedAt ? `Last seen ${when(c.locatedAt)}` : 'Has not been on duty yet')))
+        : h('div', { class: 'muted' }, c.locatedAt ? `Last seen ${ago(c.locatedAt)}` : 'Has not been on duty yet')))
       : h('li', { class: 'muted' }, 'No deliverers yet. Add them in Admins.'));
     const states = ['new', 'ready', 'assigned', 'out', 'delivered'];
     const rows = h('ul', { class: 'list' }, t.orders.length ? t.orders.map((o) => h('li', {},
@@ -600,6 +630,7 @@ async function start() {
   const me = await api('/api/admin/me');
   session.csrf = me.csrf || '';
   session.user = me.user && !me.setupRequired ? me.user : null;
+  footer(siteConfig, session.user?.roles.includes('deliverer') ? 'deliverer' : 'admin'); // deliverers get their own privacy page
   live?.close();
   drawWho();
   bell.show(Boolean(session.user));
@@ -613,6 +644,7 @@ async function start() {
   return route();
 }
 
-footer(await api('/api/config'));
+const siteConfig = await api('/api/config');
+footer(siteConfig, 'admin');
 window.addEventListener('hashchange', route);
 await start();

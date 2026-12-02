@@ -108,9 +108,23 @@ export function codeField(label, length = 6, { letters = false } = {}) {
     input.value = input.value.toUpperCase().replace(letters ? /[^A-Z2-7]/g : /[^0-9]/g, '').slice(0, length);
     squares.forEach((s, i) => { s.textContent = input.value[i] || ''; s.classList.toggle('next', i === Math.min(input.value.length, length - 1)); });
   };
-  input.addEventListener('input', draw);
+  const box = h('div', { class: 'code' }, squares, input);
+  input.addEventListener('input', () => {
+    box.classList.remove('wrong');
+    draw();
+    // The last character sends the form by itself. The button still works too.
+    if (input.value.length === length) input.form?.requestSubmit();
+  });
   draw();
-  return [h('label', { for: id }, label), h('div', { class: 'code' }, squares, input)];
+  return [h('label', { for: id }, label), box];
+}
+// "3 min ago" for a time that is close, so "last seen" reads at a glance.
+export function ago(d) {
+  const s = Math.max(0, Math.round((Date.now() - new Date(d).getTime()) / 1000));
+  if (s < 60) return 'just now';
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
+  return `${Math.floor(s / 86400)} days ago`;
 }
 export const when = (d) => new Date(d).toLocaleString('en-KE', { dateStyle: 'medium', timeStyle: 'short' });
 export const avatar = (id, large) => h('img', { class: large ? 'avatar large' : 'avatar', src: id ? `/media/avatar/${id}` : '/img/avatar.svg', alt: 'Profile picture' });
@@ -122,9 +136,18 @@ export function form(fields, submitLabel, onSubmit) {
   const el = h('form', {
     onsubmit: async (e) => {
       e.preventDefault();
+      if (button.disabled) return;
       error.textContent = '';
       button.disabled = true;
-      try { await onSubmit(Object.fromEntries(new FormData(el)), el); } catch (err) { error.textContent = err.message; }
+      try { await onSubmit(Object.fromEntries(new FormData(el)), el); } catch (err) {
+        error.textContent = err.message;
+        // A wrong code turns its boxes red and shakes them; the person can type again straight away.
+        const code = el.querySelector('.code');
+        if (code && el.querySelector('input[name="code"]')?.value) {
+          code.classList.remove('wrong'); void code.offsetWidth; code.classList.add('wrong');
+          const box = el.querySelector('input[name="code"]'); box.value = ''; box.dispatchEvent(new Event('input', { bubbles: false })); code.classList.add('wrong'); box.focus();
+        }
+      }
       button.disabled = false;
     },
   }, fields, h('div', { class: 'row actions' }, button), error);
@@ -164,12 +187,13 @@ export const act = (label, fn, cls = 'ghost') => h('button', {
   },
 }, label);
 
-export function footer(config) {
+// kind: 'customer' (also for visitors), 'admin' (admins, supervisors, main admin) or 'deliverer': each sees only its own privacy page.
+export function footer(config, kind = 'customer') {
   document.querySelector('footer').replaceChildren(
     `© ${new Date().getFullYear()} Anade A'Acharo · `,
     h('a', { href: config.portfolioUrl, rel: 'noopener' }, 'Portfolio'), ' · ',
     h('a', { href: config.sourceUrl, rel: 'noopener' }, 'Source code'), ' · ',
-    h('a', { href: '/privacy.html' }, 'Privacy'));
+    h('a', { href: { admin: '/privacy-admins.html', deliverer: '/privacy-deliverers.html' }[kind] || '/privacy.html' }, 'Privacy'));
 }
 
 // A delivery location: a link that opens it in Google Maps, and a button that shares or copies that link.

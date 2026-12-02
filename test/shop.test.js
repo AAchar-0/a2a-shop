@@ -821,7 +821,27 @@ test('deliveries: groups, sector hand-out, deliverer location, handover code, no
     const row = t.orders.find((o) => o.id === order.id);
     assert.deepEqual([row.dispatch, row.deliverer, row.handler, row.customer], ['out', 'Dora Mwangi Kamau', 'Hank Otieno Juma', 'cora']);
   }
-  assert.equal((await dora.b.post(`/api/admin/courier/orders/${order.id}/delivered`)).status, 204);
+  // The deliverer's phone is shown to the customer, never the other way round. Delivery needs the customer's code.
+  assert.equal((await dora.b.post('/api/admin/courier/phone', { phone: 'abc' })).status, 400);
+  assert.equal((await dora.b.post('/api/admin/courier/phone', { phone: '0712 345 678' })).status, 204);
+  track = (await cora.get(`/api/orders/${made.data.ref}/track`)).data;
+  assert.deepEqual([track.delivererPhone, track.arrived, track.deliveryCode], ['254712345678', false, null]);
+  assert.equal((await dora.b.get('/api/admin/courier/jobs')).data.mine[0].phone, undefined, 'the customer phone is never sent to the deliverer');
+  assert.equal(JSON.stringify((await dora.b.get('/api/admin/courier/jobs')).data).includes(String(made.data.phone || 'x7x')), false);
+  assert.equal((await dora.b.post(`/api/admin/courier/orders/${order.id}/delivered`, { code: '123456' })).status, 409, 'no code yet: tap arrived first');
+  assert.equal((await cora.post(`/api/admin/courier/orders/${order.id}/arrived`)).status, 401);
+  assert.equal((await dora.b.post(`/api/admin/courier/orders/${order.id}/arrived`)).status, 204);
+  assert.equal((await dora.b.post(`/api/admin/courier/orders/${order.id}/arrived`)).status, 204, 'pressing again keeps the same code');
+  track = (await cora.get(`/api/orders/${made.data.ref}/track`)).data;
+  assert.match(track.deliveryCode, /^\d{6}$/);
+  assert.equal(track.arrived, true);
+  assert.equal((await cora.get('/api/notifications')).data.items.some((n) => n.title === 'Your deliverer has arrived' && !n.body.includes(track.deliveryCode)), true, 'the code is not stored in the notification');
+  const badCode = track.deliveryCode === '000000' ? '111111' : '000000';
+  for (let i = 0; i < 4; i++) assert.equal((await dora.b.post(`/api/admin/courier/orders/${order.id}/delivered`, { code: badCode })).data.error, 'Wrong code, try again');
+  assert.equal((await dora.b.post(`/api/admin/courier/orders/${order.id}/delivered`, { code: badCode })).status, 409);
+  assert.equal((await dora.b.post(`/api/admin/courier/orders/${order.id}/delivered`, { code: track.deliveryCode })).status, 423, 'five wrong codes lock it, even for the right one');
+  await app.db.query('UPDATE orders SET deliver_tries = 0 WHERE id = $1', [order.id]);
+  assert.equal((await dora.b.post(`/api/admin/courier/orders/${order.id}/delivered`, { code: track.deliveryCode })).status, 204);
   assert.equal((await one('SELECT dispatch, fulfilled_at IS NOT NULL AS done FROM orders WHERE id = $1', [order.id])).done, true);
   assert.equal((await cora.get(`/api/orders/${made.data.ref}/track`)).data.canChat, false);
 });

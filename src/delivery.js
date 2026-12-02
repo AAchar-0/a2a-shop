@@ -5,7 +5,7 @@ import { publish } from './events.js';
 import { sendMail } from './mailer.js';
 import { config } from './config.js';
 
-export const MAX_JOBS = 3;              // orders one deliverer may carry at once
+export const MAX_JOBS = 5;              // orders one deliverer may carry at once
 export const MAX_CODE_TRIES = 5;
 const LOCATION_FRESH = "interval '2 minutes'"; // a deliverer's location counts as "on" for this long
 
@@ -15,6 +15,12 @@ export const twoNames = (name) => String(name || '').trim().split(/\s+/).slice(0
 // The handover code is worked out from a secret and a per-order value, so it is never stored.
 export const codeFor = (order) => {
   const n = parseInt(Buffer.from(hmac(`handover:${order.id}:${order.code_nonce}`), 'base64url').subarray(0, 4).toString('hex'), 16);
+  return String(n % 1_000_000).padStart(6, '0');
+};
+
+// The delivery code the customer gives the deliverer once they have seen their order. Also never stored.
+export const deliveryCodeFor = (order) => {
+  const n = parseInt(Buffer.from(hmac(`delivery:${order.id}:${order.deliver_nonce}`), 'base64url').subarray(0, 4).toString('hex'), 16);
   return String(n % 1_000_000).padStart(6, '0');
 };
 
@@ -94,7 +100,7 @@ export async function handover(actor, orderId, code) {
     if (o.code_tries >= MAX_CODE_TRIES) return { error: 'Too many wrong codes. Ask the main admin.', locked: true };
     if (!safeEqual(String(code || '').trim(), codeFor(o))) {
       await db.query('UPDATE orders SET code_tries = code_tries + 1 WHERE id = $1', [o.id]);
-      return { error: 'That code is not right.', wrong: true };
+      return { error: 'Wrong code, try again', wrong: true };
     }
     await db.query(`UPDATE orders SET dispatch = 'out', left_at = now() WHERE id = $1`, [o.id]);
     await notify(db, o.user_id, 'Your order has left the store', `"${o.title}" is on its way with ${twoNames(o.deliverer)}. Open the app to track your order.`, `#/track/${o.ref}`);
@@ -109,15 +115,42 @@ export async function handover(actor, orderId, code) {
   return result;
 }
 
-export async function delivered(userId, orderId) {
+// The deliverer is at the door: the customer gets a code (in the app and by email) to give once they have seen their order.
+export async function arrive(userId, orderId) {
+  const result = await tx(async (db) => {
+    const { rows: [o] } = await db.query(
+      `SELECT o.*, i.title, u.email FROM orders o JOIN items i ON i.id = o.item_id JOIN users u ON u.id = o.user_id
+        WHERE o.id = $1 AND o.deliverer_id = $2 AND o.dispatch = 'out' FOR UPDATE OF o`, [orderId, userId]);
+    if (!o) return null;
+    if (!o.deliver_nonce) {
+      o.deliver_nonce = randomToken(12);
+      await db.query('UPDATE orders SET deliver_nonce = $2, deliver_tries = 0, arrived_at = now() WHERE id = $1', [o.id, o.deliver_nonce]);
+    }
+    await notify(db, o.user_id, 'Your deliverer has arrived', 'Your delivery code is ready. Open the order to see it. Only give it to the rider once you have seen your order.', `#/track/${o.ref}`);
+    return { email: o.email, code: deliveryCodeFor(o), title: o.title, ref: o.ref };
+  });
+  if (result) {
+    await sendMail(result.email, 'Your A2A Shop delivery code',
+      `Your deliverer has arrived with "${result.title}".\nYour delivery code is ${result.code}\nOnly give this code to the rider once you have seen your order. Never share it before.\nIt is also in the app: ${config.publicUrl}/#/track/${result.ref}`).catch(() => {});
+  }
+  return result;
+}
+
+// The deliverer types the customer's code. A right code marks the order delivered; five wrong ones lock it.
+export async function delivered(userId, orderId, code) {
   return tx(async (db) => {
     const { rows: [o] } = await db.query(
-      `UPDATE orders SET dispatch = 'delivered', delivered_at = now(), fulfilled_at = coalesce(fulfilled_at, now())
-        WHERE id = $1 AND deliverer_id = $2 AND dispatch = 'out' RETURNING ref, user_id, item_id`, [orderId, userId]);
-    if (!o) return false;
-    const { rows: [i] } = await db.query('SELECT title FROM items WHERE id = $1', [o.item_id]);
-    await notify(db, o.user_id, 'Delivered', `"${i.title}" (${o.ref}) was marked delivered. Thank you for shopping with A2A Shop.`, '#/orders');
-    return true;
+      `SELECT o.*, i.title FROM orders o JOIN items i ON i.id = o.item_id WHERE o.id = $1 AND o.deliverer_id = $2 AND o.dispatch = 'out' FOR UPDATE OF o`, [orderId, userId]);
+    if (!o) return { error: 'This order is not out with you.', status: 409 };
+    if (!o.deliver_nonce) return { error: 'Tap "I have arrived" first. The customer then gets a code.', status: 409 };
+    if (o.deliver_tries >= MAX_CODE_TRIES) return { error: 'Too many wrong codes. Ask the main admin.', status: 423 };
+    if (!safeEqual(String(code || '').trim(), deliveryCodeFor(o))) {
+      await db.query('UPDATE orders SET deliver_tries = deliver_tries + 1 WHERE id = $1', [o.id]);
+      return { error: 'Wrong code, try again', status: 409, wrong: true };
+    }
+    await db.query(`UPDATE orders SET dispatch = 'delivered', delivered_at = now(), fulfilled_at = coalesce(fulfilled_at, now()) WHERE id = $1`, [o.id]);
+    await notify(db, o.user_id, 'Delivered', `"${o.title}" (${o.ref}) was delivered. Thank you for shopping with A2A Shop. You can now rate it.`, '#/orders');
+    return { ok: true };
   });
 }
 

@@ -5,7 +5,7 @@ import { client, staff, audit, checkRole } from '../auth.js';
 import { limit, hit } from '../security/http.js';
 import * as v from '../security/validate.js';
 import { publish } from '../events.js';
-import { twoNames, codeFor, onDuty, claim, handover, delivered, markReady, setLocation, clearLocation, notify, MAX_JOBS } from '../delivery.js';
+import { twoNames, codeFor, onDuty, claim, handover, arrive, delivered, deliveryCodeFor, markReady, setLocation, clearLocation, notify, MAX_JOBS } from '../delivery.js';
 import { config } from '../config.js';
 
 export const delivery = Router();
@@ -62,7 +62,7 @@ delivery.get('/api/place', client, limit('place', 20, 60), async (req, res) => {
 
 // ---------- the customer: tracking and chat ----------
 const myOrder = async (userId, ref) => {
-  const o = await one(`SELECT o.id, o.ref, o.dispatch, o.lat, o.lon, i.title, h.name AS handler, d.name AS deliverer, d.id AS "delivererId", d.lat AS dlat, d.lon AS dlon, d.located_at AS dat
+  const o = await one(`SELECT o.id, o.ref, o.dispatch, o.lat, o.lon, o.deliver_nonce, o.arrived_at, i.title, d.contact_phone AS dphone, h.name AS handler, d.name AS deliverer, d.id AS "delivererId", d.lat AS dlat, d.lon AS dlon, d.located_at AS dat
       FROM orders o JOIN items i ON i.id = o.item_id LEFT JOIN users h ON h.id = o.handler_id LEFT JOIN users d ON d.id = o.deliverer_id
      WHERE o.ref = $1 AND o.user_id = $2`, [String(ref), userId]);
   if (!o) throw new v.HttpError(404, 'Order not found');
@@ -78,6 +78,9 @@ delivery.get('/api/orders/:ref/track', client, async (req, res) => {
     courier: out && o.dlat !== null && Date.now() - new Date(o.dat).getTime() < 10 * 60_000 ? { lat: o.dlat, lon: o.dlon, at: o.dat } : null,
     destination: o.lat !== null ? { lat: o.lat, lon: o.lon } : null,
     canChat: out,
+    delivererPhone: out ? o.dphone : null,                     // the customer may call the deliverer; never the other way round
+    arrived: out && Boolean(o.arrived_at),
+    deliveryCode: out && o.deliver_nonce ? deliveryCodeFor(o) : null,
   });
 });
 const orderChat = async (orderId, after) => many(
@@ -127,14 +130,14 @@ delivery.post('/api/admin/courier/location', ...courier, limit('courier-location
 });
 delivery.post('/api/admin/courier/off', ...courier, async (req, res) => { await clearLocation(req.user.id); res.sendStatus(204); });
 delivery.get('/api/admin/courier/jobs', ...courier, async (req, res) => {
-  const me = await one('SELECT located_at, lat, lon FROM users WHERE id = $1', [req.user.id]);
+  const me = await one('SELECT located_at, lat, lon, contact_phone FROM users WHERE id = $1', [req.user.id]);
   const on = onDuty(me);
-  const fields = `o.id, o.ref, o.dispatch, o.delivery, o.lat, o.lon, i.title, h.name AS handler, c.name AS customer, o.code_nonce`;
+  const fields = `o.id, o.ref, o.dispatch, o.delivery, o.lat, o.lon, i.title, h.name AS handler, c.name AS customer, o.code_nonce, o.arrived_at`;
   const rows = await many(`SELECT ${fields} FROM orders o JOIN items i ON i.id = o.item_id JOIN users c ON c.id = o.user_id LEFT JOIN users h ON h.id = o.handler_id
       WHERE (o.deliverer_id = $1 AND o.dispatch IN ('assigned','out')) OR ($2 AND o.dispatch = 'ready' AND o.deliverer_id IS NULL) ORDER BY o.id LIMIT 60`, [req.user.id, on]);
   const shape = (o) => ({ id: o.id, ref: o.ref, dispatch: o.dispatch, title: o.title, handler: twoNames(o.handler), customer: first(o.customer),
-    delivery: o.delivery, lat: o.lat, lon: o.lon, code: on && o.dispatch === 'assigned' ? codeFor(o) : null });
-  res.json({ onDuty: on, max: MAX_JOBS, mine: rows.filter((o) => o.dispatch !== 'ready').map(shape), open: rows.filter((o) => o.dispatch === 'ready').map(shape) });
+    delivery: o.delivery, lat: o.lat, lon: o.lon, arrived: Boolean(o.arrived_at), code: on && o.dispatch === 'assigned' ? codeFor(o) : null });
+  res.json({ onDuty: on, max: MAX_JOBS, phone: me.contact_phone || '', mine: rows.filter((o) => o.dispatch !== 'ready').map(shape), open: rows.filter((o) => o.dispatch === 'ready').map(shape) });
 });
 delivery.post('/api/admin/courier/orders/:id/claim', ...courier, limit('claim', 30, 600), async (req, res) => {
   const r = await claim(req.user.id, v.id(req.params.id));
@@ -142,9 +145,22 @@ delivery.post('/api/admin/courier/orders/:id/claim', ...courier, limit('claim', 
   await audit(req, 'order.claimed', req.params.id);
   res.sendStatus(204);
 });
+delivery.post('/api/admin/courier/orders/:id/arrived', ...courier, limit('arrived', 30, 600), async (req, res) => {
+  if (!(await arrive(req.user.id, v.id(req.params.id)))) throw new v.HttpError(409, 'This order is not out with you.');
+  await audit(req, 'order.arrived', req.params.id);
+  res.sendStatus(204);
+});
 delivery.post('/api/admin/courier/orders/:id/delivered', ...courier, limit('delivered', 30, 600), async (req, res) => {
-  if (!(await delivered(req.user.id, v.id(req.params.id)))) throw new v.HttpError(409, 'This order is not out with you.');
+  const r = await delivered(req.user.id, v.id(req.params.id), req.body.code);
+  if (r.error) throw new v.HttpError(r.status, r.error);
   await audit(req, 'order.delivered', req.params.id);
+  res.sendStatus(204);
+});
+// The deliverer's own phone number, which customers see while their order is on its way.
+delivery.get('/api/admin/courier/phone', ...courier, async (req, res) => res.json({ phone: (await one('SELECT contact_phone FROM users WHERE id = $1', [req.user.id]))?.contact_phone || '' }));
+delivery.post('/api/admin/courier/phone', ...courier, limit('courier-phone', 10, 600), async (req, res) => {
+  const p = v.phone(req.body.phone);
+  await query('UPDATE users SET contact_phone = $2 WHERE id = $1', [req.user.id, p]);
   res.sendStatus(204);
 });
 const jobOrder = async (userId, id) => {
