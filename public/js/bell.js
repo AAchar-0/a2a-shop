@@ -4,7 +4,7 @@ import { h, api, when, icon } from './lib.js';
 export function createBell(base) {
   const btn = document.getElementById('bell');
   const dot = h('span', { class: 'bell-dot', hidden: true });
-  btn.append(icon('bell'), dot);
+  btn.append(h('span', { class: 'nav-icon' }, icon('bell')), h('span', { class: 'nav-label' }, 'Alerts'), dot);
   const panel = h('div', { class: 'bell-panel', hidden: true, role: 'dialog', 'aria-label': 'Notifications' });
   document.querySelector('header').append(panel);
   let state = { unread: 0, items: [] };

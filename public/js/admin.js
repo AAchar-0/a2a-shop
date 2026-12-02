@@ -1,5 +1,5 @@
 // The admin side. The server checks every action; hiding a button here is only for convenience.
-import { h, api, session, money, when, form, field, act, avatar, footer, chatBox, codeField, foreign, SIGNS, ratesCredit, locationLinks, icon, tabbar, tabName, mapBox, codeDigits } from './lib.js';
+import { h, api, session, money, when, form, field, act, avatar, footer, chatBox, codeField, foreign, SIGNS, ratesCredit, locationLinks, icon, tabbar, tabName, mapBox, codeDigits, navItem, profileIcon } from './lib.js';
 import { createBell } from './bell.js';
 
 const view = document.getElementById('view');
@@ -17,7 +17,7 @@ const isSupervisor = () => session.user.roles.includes('supervisor');
 // Home and Profile sit in the bar at the bottom of phone screens.
 const drawWho = () => tabbar(session.user ? [
   { label: 'Home', icon: icon('home'), href: '#/', match: (p) => p === '' || p === '/' },
-  { label: tabName(session.user.name), icon: avatar(session.user.hasAvatar && session.user.id), href: '#/profile', match: (p) => p.startsWith('/profile') },
+  { label: tabName(session.user.name), icon: profileIcon(session.user), href: '#/profile', match: (p) => p.startsWith('/profile') },
 ] : []);
 let live;
 let onLive = () => {};
@@ -240,7 +240,7 @@ async function orders() {
     go('#/orders');
   });
   const list = (rows) => h('ul', { class: 'list' }, rows.map((o) => h('li', {},
-    h('div', { class: 'row' }, h('strong', { class: 'grow' }, `${o.title} · ${money(o.amount)}`), h('span', { class: `tag ${o.status}` }, o.status.replace('_', ' '))),
+    h('div', { class: 'row' }, h('strong', { class: 'grow' }, `${o.title} · ${money(o.amount)}${o.listPrice && o.listPrice !== o.amount ? ` (offer, normal ${money(o.listPrice)})` : ''}`), h('span', { class: `tag ${o.status}` }, o.status.replace('_', ' '))),
     h('div', { class: 'muted' }, `${o.ref}${session.user.viewOnly ? ' · Customer details hidden' : ` · ${o.customer} · ${o.phone}`} · ${when(o.createdAt)}${o.receipt ? ` · M-Pesa ${o.receipt}` : ''}${o.fulfilledAt ? ' · Delivered' : ''}`),
     h('div', { class: 'pre' }, o.mode === 'online' ? 'Online item: send it in chat.' : o.delivery),
     o.dispatch && o.dispatch !== 'none' && h('div', {}, h('span', { class: 'tag' }, DISPATCH[o.dispatch]), h('span', { class: 'muted' }, `${o.handler ? ` · prepared by ${o.handler}` : ' · waiting for an admin to be online'}${o.deliverer ? ` · deliverer ${o.deliverer}` : ''}`)),
@@ -359,6 +359,41 @@ async function tracking() {
   onLive = () => draw().catch(() => {});
   timer = setInterval(() => draw().catch(() => {}), 15000);
   await draw();
+}
+
+// ---- Offers (main admin): a percentage off for admins, supervisors or deliverers who buy from the shop ----
+const GROUP_NAMES = { admin: 'Admins', supervisor: 'Supervisors', deliverer: 'Deliverers' };
+async function offersPage() {
+  const [{ offers: list, linked }, cats] = await Promise.all([api('/api/admin/offers'), api('/api/categories')]);
+  const groupOptions = Object.entries(GROUP_NAMES);
+  const make = form([
+    field('Who gets it', 'group', { tag: 'select', options: groupOptions }),
+    field('Category', 'categoryId', { tag: 'select', options: [['', 'All categories'], ...cats.map((c) => [c.id, c.name])] }),
+    field('Percent off (1 to 90)', 'percent', { type: 'number', required: true, min: '1', max: '90', value: '10' }),
+    field('Discounted orders per person (then the normal price applies)', 'maxOrders', { type: 'number', required: true, min: '1', max: '100', value: '3' }),
+  ], 'Add offer', async (f) => {
+    await api('/api/admin/offers', { method: 'POST', body: { group: f.group, categoryId: f.categoryId ? Number(f.categoryId) : null, percent: Number(f.percent), maxOrders: Number(f.maxOrders) } });
+    go('#/offers');
+  });
+  const link = form([
+    field('Customer account email', 'email', { type: 'email', required: true }),
+    field('Group', 'group', { tag: 'select', options: [...groupOptions, ['', 'None (remove)']] }),
+  ], 'Save', async (f) => {
+    await api('/api/admin/price-groups', { method: 'PUT', body: { email: f.email, group: f.group || null } });
+    go('#/offers');
+  });
+  show(h('h1', {}, 'Offers'),
+    h('p', { class: 'muted' }, 'A person in a group sees the normal price struck through and the offer price. In a cart, only as many items as the person has discounted orders left get the offer (the dearest first). Staff buy with a normal customer account: link that account to a group below.'),
+    h('div', { class: 'panel' }, h('h2', {}, 'New offer'), make),
+    h('h2', {}, 'Current offers'),
+    h('ul', { class: 'list' }, list.length ? list.map((o) => h('li', {},
+      h('div', { class: 'row' }, h('strong', { class: 'grow' }, `${GROUP_NAMES[o.group]} · ${o.category || 'all categories'} · ${o.percent}% off`), h('span', { class: 'tag' }, o.active ? 'on' : 'off')),
+      h('div', { class: 'muted' }, `First ${o.maxOrders} orders per person · ${o.used} used so far`),
+      h('div', { class: 'row' }, act(o.active ? 'Switch off' : 'Switch on', async () => { await api(`/api/admin/offers/${o.id}`, { method: 'PATCH', body: { active: !o.active } }); go('#/offers'); }),
+        act('Delete', async () => { if (confirm('Delete this offer?')) { await api(`/api/admin/offers/${o.id}`, { method: 'DELETE' }); go('#/offers'); } }, 'danger'))))
+      : h('li', { class: 'muted' }, 'No offers yet.')),
+    h('div', { class: 'panel' }, h('h2', {}, 'Customer accounts in a group'), link),
+    h('ul', { class: 'list' }, linked.map((u) => h('li', { class: 'row' }, h('span', { class: 'grow' }, `${u.name} · ${u.email}`), h('span', { class: 'tag' }, GROUP_NAMES[u.group])))));
 }
 
 async function chats() {
@@ -533,7 +568,7 @@ async function activity() {
   show(h('h1', {}, 'Recent activity'), h('ul', { class: 'list' }, rows.map((a) => h('li', {}, `${when(a.at)} · ${a.actor || 'unknown'} · ${a.action} ${a.target} · ${a.ip}`))));
 }
 
-const routes = { items, item, categories, orders, chats, chat, deliveries, tracking, profile, team, performance, activity };
+const routes = { items, item, categories, offers: offersPage, orders, chats, chat, deliveries, tracking, profile, team, performance, activity };
 async function route() {
   onLive = () => {};
   clearInterval(timer);
@@ -546,10 +581,12 @@ async function route() {
   if (!me.user) return start();
   session.user = me.user;
   banner.hidden = !me.user.viewOnly;
-  const links = [can('items') && ['items', 'Items'], isOwner() && ['categories', 'Categories'], can('delivery', 'payments') && ['orders', 'Orders'], can('chats') && ['chats', 'Chats'], isCourier() && ['deliveries', 'Deliveries'], (isOwner() || isSupervisor()) && ['tracking', 'Tracking'],
+  const links = [can('items') && ['items', 'Items'], isOwner() && ['categories', 'Categories'], isOwner() && ['offers', 'Offers'], can('delivery', 'payments') && ['orders', 'Orders'], can('chats') && ['chats', 'Chats'], isCourier() && ['deliveries', 'Deliveries'], (isOwner() || isSupervisor()) && ['tracking', 'Tracking'],
     ...(isOwner() ? [['team', 'Admins'], ['performance', 'Performance'], ['activity', 'Activity']] : []), ['profile', 'Profile']].filter(Boolean);
   const name = asked || links[0][0];
-  nav.replaceChildren(...links.map(([r, t]) => h('a', { href: `#/${r}`, 'aria-current': r === name && 'page', class: r === 'profile' && 'profile-link' }, t)),
+  nav.replaceChildren(...links.map(([r, t]) => (r === 'profile'
+    ? navItem({ href: '#/profile', icon: profileIcon(session.user), label: tabName(session.user.name), cls: 'n-profile profile-link', current: r === name })
+    : h('a', { href: `#/${r}`, 'aria-current': r === name && 'page' }, t))),
     h('button', { type: 'button', class: 'nav-act mobile-only danger-text', onclick: async () => { await api('/api/admin/auth/logout', { method: 'POST' }); await start(); } }, 'Sign out'));
   drawWho();
   try { await (Object.hasOwn(routes, name) ? routes[name] : routes[links[0][0]])(arg); }

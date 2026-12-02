@@ -1,6 +1,7 @@
 // The customer side. The part of the address after "#" chooses the page.
-import { h, api, session, money, when, form, field, act, avatar, footer, chatBox, codeField, foreign, SIGNS, ratesCredit, locationLinks, icon, tabbar, tabName, mapBox } from './lib.js';
+import { h, api, session, money, when, form, field, act, avatar, footer, chatBox, codeField, foreign, SIGNS, ratesCredit, locationLinks, icon, tabbar, tabName, mapBox, navItem, profileIcon } from './lib.js';
 import { createBell } from './bell.js';
+import { priceWith } from './offers.js';
 import { startAssistant } from './assistant.js';
 import { openViewer } from './viewer.js';
 
@@ -11,6 +12,12 @@ let live;            // live-update connection
 let onLive = () => {};
 const bell = createBell('/api/notifications');
 let pollTimer = null;
+// The offers this customer can still use. Prices are worked out with the same code the server charges with.
+let myOffers = [];
+const dealsFor = (items) => priceWith(myOffers, items.map((i) => ({ id: i.id, categoryId: i.categoryId, price: i.price })));
+const dealOf = (i) => dealsFor([i]).get(i.id);
+const totalOf = (items) => [...dealsFor(items).values()].reduce((n, d) => n + d.price, 0);
+const offerLeft = (deal) => myOffers.find((o) => o.id === deal.offerId)?.left ?? 0;
 let page = 0;        // changes on navigation, so old timers stop
 let aboutItem = null;
 const filters = { q: '', category: '', sort: 'new' };
@@ -31,31 +38,41 @@ async function refreshMe() {
   }
 }
 async function drawNav() {
-  const link = (hash, text) => h('a', { href: hash, 'aria-current': location.hash.startsWith(hash) && 'page' }, text);
+  const here = location.hash;
   const tabs = (cartCount) => tabbar([
     { label: 'Home', icon: icon('home'), href: '#/', match: (p) => p === '' || p === '/' },
     { label: 'Cart', icon: icon('cart'), badge: cartCount, href: session.user ? '#/cart' : '#/login', match: (p) => p.startsWith('/cart') },
-    { label: session.user ? tabName(session.user.name) : 'Profile', icon: avatar(session.user?.hasAvatar && session.user.id), href: session.user ? '#/account' : '#/login', match: (p) => p.startsWith('/account') || (!session.user && p.startsWith('/login')) },
+    { label: session.user ? tabName(session.user.name) : 'Profile', icon: profileIcon(session.user), href: session.user ? '#/account' : '#/login', match: (p) => p.startsWith('/account') || (!session.user && p.startsWith('/login')) },
   ]);
-  if (!session.user) { tabs(0); bell.show(false); return nav.replaceChildren(link('#/login', 'Sign in'), link('#/register', 'Create account')); }
+  // Share: the phone's own share sheet when there is one, otherwise the link is copied.
+  const share = navItem({ icon: icon('share'), label: 'Share', cls: 'n-share', onclick: async (e) => {
+    const label = e.currentTarget.querySelector('.nav-label');
+    const data = { title: 'A2A Shop', url: location.origin + '/' };
+    try { if (navigator.share) await navigator.share(data); else { await navigator.clipboard.writeText(data.url); label.textContent = 'Link copied'; setTimeout(() => { label.textContent = 'Share'; }, 2000); } } catch { /* cancelled */ }
+  } });
+  if (!session.user) {
+    tabs(0); bell.show(false);
+    return nav.replaceChildren(share, h('a', { href: '#/login', class: 'n-auth', 'aria-current': here.startsWith('#/login') && 'page' }, 'Sign in'), h('a', { href: '#/register', class: 'n-auth', 'aria-current': here.startsWith('#/register') && 'page' }, 'Create account'));
+  }
   bell.show(true);
   const { unread } = await api('/api/chat/unread').catch(() => ({ unread: 0 }));
   const cart = await api('/api/cart').catch(() => []);
   tabs(cart.length);
-  // On phones Cart and Profile are in the bottom bar, so they are hidden here; Share and Sign out are added.
-  const share = h('button', { type: 'button', class: 'nav-act mobile-only', onclick: async (e) => {
-    const b = e.currentTarget;
-    const data = { title: 'A2A Shop', url: location.origin + '/' };
-    try { if (navigator.share) await navigator.share(data); else { await navigator.clipboard.writeText(data.url); b.textContent = 'Link copied'; setTimeout(() => { b.textContent = 'Share shop'; }, 2000); } } catch { /* cancelled */ }
-  } }, 'Share shop');
+  // On phones the cart and the profile are in the bar at the bottom, so they are hidden in the drop-down.
   const out = h('button', { type: 'button', class: 'nav-act mobile-only danger-text', onclick: async () => { await api('/api/auth/logout', { method: 'POST' }); await refreshMe(); go('#/'); drawNav(); } }, 'Sign out');
-  nav.replaceChildren(h('a', { href: '#/cart', class: 'cart-link', 'aria-current': location.hash.startsWith('#/cart') && 'page' }, cart.length ? `Cart (${cart.length})` : 'Cart'), link('#/chat', unread ? `Chat (${unread})` : 'Chat'), link('#/orders', 'My orders'),
-    h('a', { href: '#/account', class: 'row profile-link' }, avatar(session.user.hasAvatar && session.user.id), tabName(session.user.name)), share, out);
+  nav.replaceChildren(share,
+    navItem({ href: '#/cart', icon: icon('cart'), label: 'Cart', cls: 'n-cart', badge: cart.length, current: here.startsWith('#/cart') }),
+    navItem({ href: '#/chat', icon: icon('chat'), label: 'Chat', cls: 'n-chat', badge: unread, current: here.startsWith('#/chat') }),
+    navItem({ href: '#/orders', icon: icon('basket'), label: 'My orders', cls: 'n-orders', current: here.startsWith('#/orders') }),
+    navItem({ href: '#/account', icon: profileIcon(session.user), label: tabName(session.user.name), cls: 'n-profile profile-link', current: here.startsWith('#/account') }),
+    out);
 }
 
+// The normal price struck through next to the offer price, when this customer has an offer on the item.
+const priceText = (i) => { const d = dealOf(i); return d.percent ? [h('s', { class: 'was', 'aria-label': 'Normal price' }, money(i.price)), ' ', money(d.price), h('span', { class: 'tag offer' }, `-${d.percent}%`)] : money(i.price); };
 const card = (i) => h('a', { class: 'card', href: `#/item/${i.id}` },
   h('div', { class: `photo ${i.soldOut ? 'sold' : ''}` }, i.image && h('img', { src: i.image, alt: i.title, loading: 'lazy', decoding: 'async' })),
-  h('div', { class: 'body' }, h('div', {}, i.title), h('div', { class: 'price' }, money(i.price)), h('div', { class: 'muted' }, i.category)));
+  h('div', { class: 'body' }, h('div', {}, i.title), h('div', { class: 'price' }, priceText(i)), h('div', { class: 'muted' }, i.category)));
 
 async function home() {
   const mine = page;
@@ -101,7 +118,7 @@ function linkButton(action) {
 }
 
 // The price, with $ and £ buttons that convert it at today's rate. Pressing the lit button goes back to KES.
-function priceBlock(data, rates) {
+function priceBlock(data, rates, deal) {
   const shown = h('span', { class: 'price', 'aria-live': 'polite' });
   const note = h('p', { class: 'muted' });
   let current = 'KES';
@@ -111,16 +128,21 @@ function priceBlock(data, rates) {
     'aria-label': c === 'USD' ? 'Show price in US dollars' : 'Show price in British pounds',
     onclick: () => { current = current === c ? 'KES' : c; draw(); } }, SIGNS[c]));
   function draw() {
-    shown.textContent = current === 'KES' ? money(data.price) : foreign(inCurrency(current), current);
+    const base = current === 'KES' ? data.price : inCurrency(current);
+    const now = current === 'KES' ? deal.price : base * (deal.price / data.price);
+    const fmt = (n) => (current === 'KES' ? money(n) : foreign(n, current));
+    shown.replaceChildren(...(deal.percent ? [h('s', { class: 'was', 'aria-label': 'Normal price' }, fmt(base)), ' ', fmt(now)] : [fmt(base)]));
     buttons.forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.currency === current)));
-    note.replaceChildren(...(current === 'KES' ? [] : [`You pay ${money(data.price)} with M-Pesa. `, ratesCredit()]));
+    note.replaceChildren(...(current === 'KES' ? [] : [`You pay ${money(deal.price)} with M-Pesa. `, ratesCredit()]));
   }
   draw();
-  return h('div', {}, h('div', { class: 'row' }, shown, buttons), note);
+  return h('div', {}, h('div', { class: 'row' }, shown, buttons), deal.percent > 0 && h('p', { class: 'safety' }, `Your offer: ${deal.percent}% off. ${offerLeft(deal)} discounted ${offerLeft(deal) === 1 ? 'order' : 'orders'} left, including this one.`), note);
 }
 
 async function item(id) {
   const data = await api(`/api/items/${id}`);
+  const deal = dealOf(data);
+  const pay = deal.price; // what M-Pesa will be asked for
   const rates = await api('/api/rates').catch(() => null);
   const main = h('img', { alt: data.title });
   const caption = h('p', { class: 'muted pre' });
@@ -159,21 +181,21 @@ async function item(id) {
       form([field('M-Pesa phone number', 'phone', { type: 'tel', required: true, placeholder: '0712 345 678', autocomplete: 'tel' }),
         online ? h('p', { class: 'muted' }, 'This item is sent to you online, so no delivery details are needed.')
           : field('Delivery details', 'delivery', { tag: 'textarea', required: true, minlength: '3', maxlength: '300', placeholder: 'Town, street or pickup point' })],
-      `Pay ${money(data.price)}`, async (f) => {
+      `Pay ${money(pay)}`, async (f) => {
         let location = null;
         if (!online) {
-          const answer = await confirmDelivery(data, f);
+          const answer = await confirmDelivery({ ...data, price: pay }, f);
           if (!answer) return; // they went back to change something
           location = answer.location;
         }
-        const order = await api('/api/orders', { method: 'POST', body: { itemId: data.id, expected: data.price, ...f, location } });
+        const order = await api('/api/orders', { method: 'POST', body: { itemId: data.id, expected: pay, ...f, location } });
         go(`#/order/${order.ref}`);
       })];
   }
   if (session.user && !data.soldOut) action = [h('p', { class: 'row' }, cartButton()), ...action];
   show(h('div', { class: 'two' },
     h('div', {}, h('div', { class: `photo big ${data.soldOut ? 'sold' : ''}` }, data.images.length > 0 && main), thumbs, caption),
-    h('div', {}, h('p', { class: 'muted' }, data.category), h('h1', {}, data.title), priceBlock(data, rates),
+    h('div', {}, h('p', { class: 'muted' }, data.category), h('h1', {}, data.title), priceBlock(data, rates, deal),
       h('p', { class: 'pre' }, data.description), linkButton(data.action), h('div', { class: 'panel' }, action),
       session.user && !data.soldOut && h('p', {}, act('Ask about this item', () => { aboutItem = data; go('#/chat'); })))));
   pick(0);
@@ -241,7 +263,8 @@ const checkoutTitle = (items) => (items.length === 1 ? items[0].title : `${items
 
 // Pay for one cart item or several at once: one phone number and one M-Pesa prompt for everything chosen.
 function checkout(items) {
-  const total = items.reduce((sum, i) => sum + i.price, 0);
+  const deals = dealsFor(items);
+  const total = totalOf(items);
   const physical = items.some((i) => i.mode !== 'online');
   const box = h('dialog', { class: 'confirm', 'aria-labelledby': 'checkout-title' });
   const close = () => { window.removeEventListener('hashchange', close); if (box.open) box.close(); box.remove(); };
@@ -258,13 +281,13 @@ function checkout(items) {
     }
     const body = { phone: f.phone, delivery: f.delivery || '', location };
     const made = items.length === 1
-      ? await api('/api/orders', { method: 'POST', body: { itemId: items[0].id, expected: items[0].price, ...body } })
+      ? await api('/api/orders', { method: 'POST', body: { itemId: items[0].id, expected: total, ...body } })
       : await api('/api/orders/batch', { method: 'POST', body: { itemIds: items.map((i) => i.id), expected: total, ...body } });
     close();
     go(items.length === 1 ? `#/order/${made.ref}` : `#/order/${made.ref}/all`);
   });
   box.append(h('h2', { id: 'checkout-title' }, 'Pay with M-Pesa'),
-    h('ul', { class: 'list' }, items.map((i) => h('li', { class: 'row' }, h('span', { class: 'grow' }, i.title), h('span', { class: 'price' }, money(i.price))))),
+    h('ul', { class: 'list' }, items.map((i) => h('li', { class: 'row' }, h('span', { class: 'grow' }, i.title), h('span', { class: 'price' }, deals.get(i.id).percent ? [h('s', { class: 'was' }, money(i.price)), ' ', money(deals.get(i.id).price)] : money(i.price))))),
     h('p', { class: 'price' }, `Total: ${money(total)}`),
     config.paymentsTestMode && h('p', { class: 'safety' }, 'M-Pesa is running in test mode. No real money is taken and nothing is delivered yet.'),
     pay, h('div', { class: 'row actions' }, h('button', { type: 'button', class: 'ghost', onclick: close }, 'Cancel')));
@@ -278,7 +301,8 @@ async function cart() {
   const list = await api('/api/cart');
   const buyable = list.filter((i) => i.available);
   const picked = new Set();
-  const sum = (rows) => rows.reduce((n, i) => n + i.price, 0);
+  const sum = totalOf; // offers are worked out for exactly the items being paid
+  const shownDeals = dealsFor(buyable);
   // The total is always at the bottom. Tick items to pay for only those; otherwise pay for everything at once.
   const bar = h('div', { class: 'cart-bar' });
   const drawBar = () => {
@@ -301,7 +325,7 @@ async function cart() {
     const li = h('li', { class: 'row cart-row', onclick: (e) => { if (i.available && !e.target.closest('a, button, input, label')) box.click(); } },
       h('label', { class: 'pick' }, box),
       h('div', { class: 'cart-pic' }, i.image && h('img', { src: i.image, alt: '' })),
-      h('div', { class: 'grow' }, h('a', { href: `#/item/${i.id}` }, i.title), h('div', { class: 'price' }, money(i.price)),
+      h('div', { class: 'grow' }, h('a', { href: `#/item/${i.id}` }, i.title), h('div', { class: 'price' }, shownDeals.get(i.id)?.percent && i.available ? [h('s', { class: 'was' }, money(i.price)), ' ', money(shownDeals.get(i.id).price), h('span', { class: 'tag offer' }, `-${shownDeals.get(i.id).percent}%`)] : money(i.price)),
         !i.available && h('span', { class: 'tag' }, i.soldOut ? 'Out of stock' : 'No longer available')),
       act('Remove', async () => { await api(`/api/cart/${i.id}`, { method: 'DELETE' }); await drawNav(); await route(); }));
     return li;
@@ -474,6 +498,7 @@ async function route() {
   clearInterval(pollTimer);
   document.documentElement.classList.remove('has-bar'); // only the cart has a bar at the bottom
   const [, name = '', arg, extra] = location.hash.split('/');
+  myOffers = session.user ? (await api('/api/offers').catch(() => ({ offers: [] }))).offers : [];
   const needsUser = ['order', 'orders', 'cart', 'chat', 'account', 'track'].includes(name);
   if (needsUser && !session.user) return go('#/login');
   try { await (Object.hasOwn(routes, name) ? routes[name] : home)(arg, extra); }

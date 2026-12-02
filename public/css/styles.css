@@ -18,24 +18,27 @@ img{max-width:100%;display:block}
    the person's name and picture, and a menu button); the links and the theme choices live in the drop-down menu. */
 header{position:sticky;top:0;z-index:5;background:var(--bg);border-bottom:3px solid var(--accent)}
 .bar{max-width:1140px;margin:0 auto;padding:.5rem 1rem;display:flex;gap:.5rem;align-items:center;flex-wrap:wrap}
-.brand{order:1;font-weight:800;font-size:1.3rem;color:var(--ink);text-decoration:none;margin-right:auto}
+.brand{order:0;font-weight:800;font-size:1.3rem;color:var(--ink);text-decoration:none;margin-right:auto}
 .brand span{background:var(--second);color:var(--on);border-radius:6px;padding:0 .35rem;margin-right:.3rem}
-nav{order:2;display:flex;gap:.25rem;flex-wrap:wrap;align-items:center}
+nav{display:flex;gap:.25rem;flex-wrap:wrap;align-items:center}
 nav:empty{display:none}
 nav a{color:var(--ink);text-decoration:none;padding:.4rem .65rem;border-radius:8px}
 nav a[aria-current="page"]{background:var(--accent-soft)}
-[data-theme-toggle]{order:3}
+[data-theme-toggle]{order:7}
+.n-share{order:1}.n-auth{order:2}.n-cart{order:2}.n-chat{order:3}.n-orders{order:4}.bell{order:5}.n-profile{order:6}
 .menu-btn,.theme-row,.tabbar{display:none}
-@media(min-width:901px){.menu,.menu[hidden]{display:contents}.mobile-only{display:none!important}}
+@media(min-width:901px){.menu,.menu[hidden]{display:contents}nav{display:contents}.bell-panel{right:3.5rem}.mobile-only{display:none!important}.bar>[data-theme-toggle]{border:0;border-radius:8px;width:2.2rem;height:2.2rem}.bar>[data-theme-toggle] svg{width:1.35rem;height:1.35rem}}
 
 @media(max-width:900px){
   .bar{flex-wrap:nowrap;gap:.4rem;padding:.4rem .75rem}
   .bar>[data-theme-toggle]{display:none}
   .brand{font-size:1.15rem;white-space:nowrap;min-width:0;overflow:hidden;text-overflow:ellipsis}
-  :root{--tabs:3.9rem}
+  :root{--tabs:3.2rem}
   .menu-btn{order:3;display:grid;place-items:center;flex:none;width:2.5rem;height:2.5rem;padding:0;border:0;border-radius:8px;background:transparent;color:var(--ink)}
   .menu-btn:hover{filter:none;background:var(--accent-soft)}
-  .bell{border:0;width:2.5rem;height:2.5rem;border-radius:8px}
+  .bell{order:2;width:2.5rem;height:2.5rem;padding:0;border-radius:8px}
+  .bell .nav-label,.n-cart{display:none}
+  .bell .nav-icon svg{width:1.5rem;height:1.5rem}
   .menu-btn svg{display:block;width:1.5rem;height:1.5rem}
   .menu{position:absolute;top:100%;right:.5rem;margin-top:.35rem;z-index:6;width:min(17rem,calc(100vw - 1rem));max-height:calc(100vh - 5rem);overflow-y:auto;padding:.5rem;background:var(--bg);border:1px solid var(--line);border-radius:14px}
   .menu[hidden]{display:none}
@@ -44,6 +47,8 @@ nav a[aria-current="page"]{background:var(--accent-soft)}
   .theme-row .icon-btn[aria-pressed="true"]{background:var(--accent-soft);border-color:var(--accent)}
   .menu nav{flex-direction:column;align-items:stretch;flex-wrap:nowrap;gap:.1rem}
   .menu nav a{padding:.65rem .75rem}
+  .menu nav .nav-item{flex-direction:row;justify-content:flex-start;gap:.75rem;font-size:1rem;font-weight:400;width:100%;padding:.65rem .75rem}
+  .menu nav .nav-item .nav-label{white-space:normal}
   .menu nav .profile-link,.menu nav .cart-link{display:none}
   /* The header's bottom border is the scroll progress bar. */
   header{border-bottom-color:var(--line)}
@@ -155,19 +160,30 @@ code{background:var(--second-soft);border-radius:6px;padding:.1rem .35rem;overfl
 .dock{position:fixed;left:0;right:0;bottom:0;z-index:12;background:var(--bg)}
 footer{height:var(--foot);display:flex;align-items:center;justify-content:center;white-space:nowrap;overflow:hidden;margin:0;padding:0 .5rem;border-top:1px solid var(--line);font-size:.8rem;color:var(--muted)}
 footer a{padding:.5rem .25rem}
-.tab{flex:1;min-width:0;max-width:6.5rem;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:.15rem;height:100%;padding:.25rem 0;border:0;border-radius:0;background:transparent;color:var(--muted);font-size:.68rem;font-weight:600;text-decoration:none}
+.tab{position:relative;flex:1;min-width:0;max-width:6.5rem;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;gap:.1rem;height:100%;padding:.2rem 0 .25rem;border:0;border-radius:0;background:transparent;color:var(--muted);font-size:.68rem;font-weight:600;text-decoration:none}
 .tab:hover{filter:none;background:transparent}
 .tab[aria-current="page"]{color:var(--link)}
-.tab-icon{position:relative;width:1.7rem;height:1.7rem;display:grid;place-items:center}
-.tab-icon svg,.tab-icon img{width:1.5rem;height:1.5rem}
-.tab .avatar{width:1.7rem;height:1.7rem}
+/* The chosen tab: a small rounded square resting on the footer's top line, narrower than the tab itself. */
+.tab[aria-current="page"]::before{content:"";position:absolute;left:.7rem;right:.7rem;top:.15rem;bottom:0;background:var(--accent-soft);border-radius:10px 10px 0 0;z-index:-1}
+.tab-icon,.nav-icon{position:relative;display:grid;place-items:center}
+.tab-icon{width:1.5rem;height:1.5rem}
+.tab-icon svg,.tab-icon img{width:1.35rem;height:1.35rem}
+.tab .avatar{width:1.45rem;height:1.45rem}
+.tab-label{font-size:.62rem}
+/* Top bar items on large screens: an icon with its name under it, no circles. */
+.nav-item{display:flex;flex-direction:column;align-items:center;gap:.1rem;padding:.2rem .5rem;border:0;border-radius:8px;background:transparent;color:var(--ink);font-size:.68rem;font-weight:600;text-decoration:none;position:relative}
+.nav-item:hover{filter:none;background:var(--accent-soft)}
+.nav-item[aria-current="page"]{background:var(--accent-soft)}
+.nav-item svg{display:block;width:1.35rem;height:1.35rem}
+.nav-item .avatar{width:1.4rem;height:1.4rem}
+.nav-item .nav-label{max-width:6rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .tab-label{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .tab-badge{position:absolute;top:-.25rem;right:-.6rem;min-width:1.05rem;height:1.05rem;padding:0 .25rem;border-radius:1rem;background:var(--second);color:var(--on);font-size:.62rem;line-height:1.05rem;text-align:center}
 .nav-act{display:block;width:100%;text-align:left;background:transparent;border:0;border-radius:8px;padding:.65rem .75rem;color:var(--ink);font-weight:400}
 .nav-act:hover{filter:none;background:var(--accent-soft)}
 .danger-text{color:var(--danger)}
 @media(max-width:900px){
-  .tabbar{display:flex;justify-content:space-around;height:calc(var(--tabs));background:var(--bg);border-top:1px solid var(--line)}
+  .tabbar{display:flex;justify-content:space-around;height:var(--tabs);background:var(--bg)}
   footer{font-size:.66rem}
   footer a{padding:.6rem .4rem}
   .assistant-cat,.assistant-hint{display:none}
@@ -195,9 +211,9 @@ html.scroll-dragging .scroll-thumb{cursor:grabbing}
 .confirm .loc-box iframe{height:140px}
 .code-digits{display:flex;gap:.4rem;margin:.4rem 0}
 .code-digits .square{width:2.4rem;height:2.9rem;display:grid;place-items:center;border:2px solid var(--line);border-radius:10px;font-size:1.5rem;font-weight:800;background:var(--bg)}
-.bell{position:relative;order:3}
+.bell{position:relative}
 .bell[hidden]{display:none}
-.bell-dot{position:absolute;top:.35rem;right:.35rem;width:.65rem;height:.65rem;border-radius:50%;background:#d93025;border:2px solid var(--bg)}
+.bell-dot{position:absolute;top:.2rem;right:.55rem;width:.65rem;height:.65rem;border-radius:50%;background:#d93025;border:2px solid var(--bg)}
 .bell-panel{position:absolute;top:100%;right:.5rem;margin-top:.35rem;z-index:7;width:min(22rem,calc(100vw - 1rem));max-height:min(26rem,calc(100vh - 6rem));overflow-y:auto;padding:.7rem;background:var(--bg);border:1px solid var(--line);border-radius:14px}
 .bell-panel[hidden]{display:none}
 .bell-panel .list{margin-top:.5rem}
@@ -206,6 +222,8 @@ html.scroll-dragging .scroll-thumb{cursor:grabbing}
 .steps li{border:1px solid var(--line);border-radius:12px;padding:.45rem .8rem;color:var(--muted)}
 .steps li.done{color:var(--ink)}
 .steps li[aria-current="step"]{border-color:var(--accent);background:var(--accent-soft);color:var(--ink);font-weight:700}
+.was{text-decoration:line-through;color:var(--muted);font-weight:400}
+.tag.offer{margin-left:.4rem;background:var(--accent-soft)}
 .place{font-weight:600}
 .confirm{width:min(26rem,calc(100% - 2rem));max-height:90vh;border:1px solid var(--line);border-radius:18px;padding:1.2rem;background:var(--bg);color:var(--ink)}
 .confirm::backdrop{background:rgba(0,0,0,.5)}

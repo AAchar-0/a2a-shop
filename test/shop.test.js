@@ -825,3 +825,54 @@ test('deliveries: groups, sector hand-out, deliverer location, handover code, no
   assert.equal((await one('SELECT dispatch, fulfilled_at IS NOT NULL AS done FROM orders WHERE id = $1', [order.id])).done, true);
   assert.equal((await cora.get(`/api/orders/${made.data.ref}/track`)).data.canChat, false);
 });
+
+test('offers: a price group gets a percentage off for a set number of orders, on the same price the server charges', async () => {
+  await app.db.query('DELETE FROM rate_limits');
+  const cats = (await app.db.query('SELECT id FROM categories ORDER BY id')).rows.map((r) => r.id);
+  const vera = await client('vera');
+  const plain = await client('plain');
+  assert.equal((await admin.put('/api/admin/price-groups', { email: 'vera@example.com', group: 'supervisor' })).status, 403, 'only the main admin links accounts');
+  assert.equal((await owner.put('/api/admin/price-groups', { email: 'nobody@example.com', group: 'supervisor' })).status, 404);
+  assert.equal((await owner.put('/api/admin/price-groups', { email: 'vera@example.com', group: 'boss' })).status, 400);
+  assert.equal((await owner.put('/api/admin/price-groups', { email: 'vera@example.com', group: 'supervisor' })).status, 204);
+  assert.equal((await owner.post('/api/admin/offers', { group: 'supervisor', categoryId: cats[0], percent: 95, maxOrders: 3 })).status, 400);
+  assert.equal((await admin.post('/api/admin/offers', { group: 'supervisor', categoryId: cats[0], percent: 10, maxOrders: 3 })).status, 403);
+  const made = await owner.post('/api/admin/offers', { group: 'supervisor', categoryId: cats[0], percent: 10, maxOrders: 3 });
+  assert.equal(made.status, 201);
+  assert.deepEqual((await vera.get('/api/offers')).data.offers.map((o) => [o.percent, o.left]), [[10, 3]]);
+  assert.deepEqual((await plain.get('/api/offers')).data.offers, [], 'nobody else sees it');
+
+  const a = await newItem({ categoryId: cats[0], price: 1200 });
+  assert.equal((await vera.post('/api/orders', { itemId: a, phone: '0700000101', delivery: 'Nairobi CBD pickup', expected: 1200 })).status, 409, 'the old price is refused');
+  const single = await vera.post('/api/orders', { itemId: a, phone: '0700000101', delivery: 'Nairobi CBD pickup', expected: 1080 });
+  assert.equal(single.status, 201);
+  assert.equal(app.mpesa.pushes.at(-1).Amount, 1080, 'M-Pesa is asked for the offer price');
+  assert.deepEqual(await one('SELECT amount_kes, list_kes, offer_id IS NOT NULL AS offer FROM orders WHERE ref = $1', [single.data.ref]), { amount_kes: 1080, list_kes: 1200, offer: true });
+  await callback(single.data.ref, app.mpesa.pushes.at(-1).id, { amount: 1080, receipt: 'QKTOFFER01' });
+  assert.equal((await vera.get('/api/offers')).data.offers[0].left, 2);
+  assert.equal((await plain.post('/api/orders', { itemId: await newItem({ categoryId: cats[0], price: 1200 }), phone: '0700000102', delivery: 'Nairobi CBD pickup' })).data.amount_kes, 1200);
+
+  // A cart: only as many items as the offer has left get it (the dearest first); the rest pay the normal price.
+  const ids = [];
+  for (const price of [2000, 5000, 3000, 4000]) { const id = await newItem({ categoryId: cats[0], price }); ids.push(id); await vera.put(`/api/cart/${id}`); }
+  assert.ok((await vera.get('/api/cart')).data.every((i) => i.categoryId === cats[0]));
+  const other = await newItem({ categoryId: cats[1] ?? cats[0], price: 1000 });
+  assert.equal((await vera.post('/api/orders/batch', { itemIds: ids, phone: '0700000103', delivery: 'Nairobi CBD pickup', expected: 14000 })).status, 409);
+  const batch = await vera.post('/api/orders/batch', { itemIds: ids, phone: '0700000103', delivery: 'Nairobi CBD pickup', expected: 4500 + 3600 + 3000 + 2000 });
+  assert.equal(batch.status, 201);
+  assert.equal(app.mpesa.pushes.at(-1).Amount, 13100);
+  assert.equal((await one('SELECT count(*)::int AS n FROM orders WHERE batch_ref = $1 AND offer_id IS NOT NULL', [batch.data.ref ? (await one('SELECT batch_ref FROM orders WHERE ref = $1', [batch.data.ref])).batch_ref : ''])).n, 2);
+  assert.deepEqual((await vera.get('/api/offers')).data.offers, [], 'the count is used up, so the normal price applies from now on');
+  assert.equal((await vera.post('/api/orders', { itemId: other, phone: '0700000104', delivery: 'Nairobi CBD pickup', expected: 1000 })).status, 201);
+
+  // An unpaid, closed order gives its offer back; the main admin can switch an offer off or remove it.
+  await app.db.query(`UPDATE orders SET status = 'failed', holds_stock = false WHERE ref = $1`, [single.data.ref]);
+  assert.equal((await vera.get('/api/offers')).data.offers[0].left, 1);
+  const id = made.data.id;
+  assert.equal((await owner.patch?.(`/api/admin/offers/${id}`, { active: false }) ?? await owner.req('PATCH', `/api/admin/offers/${id}`, { body: { active: false } })).status, 204);
+  assert.deepEqual((await vera.get('/api/offers')).data.offers, []);
+  const listed = (await owner.get('/api/admin/offers')).data;
+  assert.deepEqual([listed.offers[0].group, listed.offers[0].percent, listed.offers[0].active], ['supervisor', 10, false]);
+  assert.equal(listed.linked[0].email, 'vera@example.com');
+  assert.equal((await owner.del(`/api/admin/offers/${id}`)).status, 204);
+});

@@ -8,6 +8,7 @@ import { accounts } from './routes/accounts.js';
 import { shop, mpesaCallback } from './routes/shop.js';
 import { admin } from './routes/admin.js';
 import { delivery } from './routes/delivery.js';
+import { offers } from './routes/offers.js';
 import { assistant } from './routes/assistant.js';
 
 export function createApp() {
@@ -29,7 +30,7 @@ export function createApp() {
     if (req.path.startsWith('/api/')) res.set('Cache-Control', 'no-store');
     next();
   });
-  app.use(accounts, shop, assistant, delivery, admin);
+  app.use(accounts, shop, assistant, delivery, offers, admin);
 
   app.use((req, res) => res.status(404).json({ error: 'Not found' }));
   // Errors: say what the visitor needs to know; keep internal details in the server log only.

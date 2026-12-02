@@ -212,7 +212,7 @@ admin.get('/api/admin/orders', needs('delivery', 'payments'), async (req, res) =
   const rows = await many(
     `SELECT o.id, o.ref, o.status, o.amount_kes AS amount, o.phone, o.delivery, coalesce(o.receipt, (SELECT l.receipt FROM orders l WHERE l.batch_ref = o.batch_ref AND l.receipt IS NOT NULL LIMIT 1)) AS receipt, o.note, o.created_at AS "createdAt",
             o.fulfilled_at AS "fulfilledAt", o.delivery_mode AS mode, o.lat, o.lon, i.title, u.name AS customer, u.id AS "clientId",
-            o.dispatch, o.handler_id AS "handlerId", hd.name AS handler, dl.name AS deliverer, o.code_tries AS "codeTries"
+            o.dispatch, o.list_kes AS "listPrice", o.handler_id AS "handlerId", hd.name AS handler, dl.name AS deliverer, o.code_tries AS "codeTries"
        FROM orders o JOIN items i ON i.id = o.item_id JOIN users u ON u.id = o.user_id LEFT JOIN users hd ON hd.id = o.handler_id LEFT JOIN users dl ON dl.id = o.deliverer_id
       WHERE o.id < $1 AND ${filter}
         AND (o.dispatch NOT IN ('out','delivered') OR o.handler_id = $2 OR $3) -- once an order has left the shop, only its admin, supervisors and the main admin see it

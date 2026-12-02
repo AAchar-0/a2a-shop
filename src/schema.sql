@@ -299,3 +299,25 @@ CREATE TABLE IF NOT EXISTS order_messages (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS order_messages_order ON order_messages (order_id, id);
+
+-- Offers: a percentage off for customers in a price group (admins, supervisors or deliverers), optionally for one
+-- category, for the first N orders each person makes. The main admin links a customer account to a group.
+CREATE TABLE IF NOT EXISTS offers (
+  id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  price_group text NOT NULL CHECK (price_group IN ('admin','supervisor','deliverer')),
+  category_id bigint REFERENCES categories ON DELETE CASCADE,
+  percent     int NOT NULL CHECK (percent BETWEEN 1 AND 90),
+  max_orders  int NOT NULL CHECK (max_orders BETWEEN 1 AND 100),
+  active      boolean NOT NULL DEFAULT true,
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                  WHERE table_schema = current_schema() AND table_name = 'orders' AND column_name = 'offer_id') THEN
+    ALTER TABLE users ADD COLUMN price_group text CHECK (price_group IN ('admin','supervisor','deliverer'));
+    ALTER TABLE orders ADD COLUMN offer_id bigint REFERENCES offers ON DELETE SET NULL;
+    ALTER TABLE orders ADD COLUMN list_kes int;
+  END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS orders_offer ON orders (user_id, offer_id) WHERE offer_id IS NOT NULL;

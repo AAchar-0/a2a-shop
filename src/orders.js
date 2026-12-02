@@ -8,6 +8,7 @@ import { stkPush, stkQuery } from './mpesa.js';
 import { publish } from './events.js';
 import { giveTurn } from './turns.js';
 import { enterDispatch } from './delivery.js';
+import { priceItems } from './offers.js';
 
 export const VISIBLE = (a = 'i') => `${a}.status = 'published' AND (${a}.sold_out_at IS NULL OR ${a}.sold_out_at > now() - make_interval(days => ${Number(config.soldOutDays)}))`;
 
@@ -34,10 +35,11 @@ export async function createOrder(user, { itemId, phone, delivery, location, exp
   // 1) Reserve one unit.
   const order = await tx(async (db) => {
     await db.query('SELECT pg_advisory_xact_lock(727002, $1)', [user.id % 2147483647]);
-    const { rows: [item] } = await db.query(`SELECT id, price_kes, stock, reserved, delivery_mode FROM items i WHERE id = $1 AND ${VISIBLE()} FOR UPDATE`, [itemId]);
+    const { rows: [item] } = await db.query(`SELECT id, category_id, price_kes, stock, reserved, delivery_mode FROM items i WHERE id = $1 AND ${VISIBLE()} FOR UPDATE`, [itemId]);
     if (!item) throw new HttpError(404, 'This item is no longer available');
     // Dollar and pound prices move with the exchange rate: never charge a different amount from the one shown.
-    if (expected && expected !== item.price_kes) throw new HttpError(409, 'The price has changed. Reload the page to see the new price.');
+    const deal = (await priceItems(db, user.id, [item])).get(Number(item.id)); // the customer's offer, if they have one
+    if (expected && expected !== deal.price) throw new HttpError(409, 'The price has changed. Reload the page to see the new price.');
     // Online items are sent to the customer, so no delivery details or location are kept.
     const online = item.delivery_mode === 'online';
     if (!online && delivery.length < 3) throw new HttpError(400, 'Delivery details are required');
@@ -47,8 +49,8 @@ export async function createOrder(user, { itemId, phone, delivery, location, exp
     if (mine.same > 0 || mine.n >= 2) throw new HttpError(409, 'Finish the payment prompt already on your phone first');
     await db.query('UPDATE items SET reserved = reserved + 1 WHERE id = $1', [item.id]);
     const { rows: [o] } = await db.query(
-      `INSERT INTO orders (ref, user_id, item_id, amount_kes, phone, delivery, status, delivery_mode, lat, lon) VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9) RETURNING *`,
-      [newRef(), user.id, item.id, item.price_kes, phone, online ? '' : delivery, item.delivery_mode, where?.lat ?? null, where?.lon ?? null]); // the price always comes from the database
+      `INSERT INTO orders (ref, user_id, item_id, amount_kes, phone, delivery, status, delivery_mode, lat, lon, offer_id, list_kes) VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,$11) RETURNING *`,
+      [newRef(), user.id, item.id, deal.price, phone, online ? '' : delivery, item.delivery_mode, where?.lat ?? null, where?.lon ?? null, deal.offerId, item.price_kes]); // the price always comes from the database
     return o;
   });
   // 2) Ask Safaricom to show the PIN prompt (outside the transaction: never hold locks while waiting on a network).
@@ -76,12 +78,14 @@ export async function createBatch(user, { itemIds, phone, delivery, location, ex
     const ids = [...new Set(itemIds)].sort((a, b) => a - b); // a fixed order prevents deadlocks
     const items = [];
     for (const id of ids) {
-      const { rows: [item] } = await db.query(`SELECT id, title, price_kes, stock, reserved, delivery_mode FROM items i WHERE id = $1 AND ${VISIBLE()} FOR UPDATE`, [id]);
+      const { rows: [item] } = await db.query(`SELECT id, category_id, title, price_kes, stock, reserved, delivery_mode FROM items i WHERE id = $1 AND ${VISIBLE()} FOR UPDATE`, [id]);
       if (!item) throw new HttpError(404, 'One of these items is no longer available. Reload your cart.');
       if (item.stock - item.reserved < 1) throw new HttpError(409, item.stock === 0 ? `Sorry, "${item.title}" is out of stock` : `Someone is paying for "${item.title}" right now. Try again in a few minutes.`);
       items.push(item);
     }
-    const total = items.reduce((sum, i) => sum + i.price_kes, 0);
+    // An offer only covers as many orders as the main admin set, so past that number the normal price applies.
+    const deals = await priceItems(db, user.id, items);
+    const total = items.reduce((sum, i) => sum + deals.get(Number(i.id)).price, 0);
     if (expected && expected !== total) throw new HttpError(409, 'The total has changed. Reload your cart to see the new total.');
     if (items.some((i) => i.delivery_mode !== 'online') && delivery.length < 3) throw new HttpError(400, 'Delivery details are required');
     const { rows: [mine] } = await db.query(`SELECT count(DISTINCT coalesce(batch_ref, id::text))::int AS n, count(*) FILTER (WHERE item_id = ANY($2::bigint[]))::int AS same FROM orders WHERE user_id = $1 AND status = 'pending'`, [user.id, ids]);
@@ -92,8 +96,8 @@ export async function createBatch(user, { itemIds, phone, delivery, location, ex
       await db.query('UPDATE items SET reserved = reserved + 1 WHERE id = $1', [item.id]);
       const online = item.delivery_mode === 'online';
       const { rows: [o] } = await db.query(
-        `INSERT INTO orders (ref, user_id, item_id, amount_kes, phone, delivery, status, delivery_mode, lat, lon, batch_ref) VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10) RETURNING *`,
-        [newRef(), user.id, item.id, item.price_kes, phone, online ? '' : delivery, item.delivery_mode, online ? null : (location?.lat ?? null), online ? null : (location?.lon ?? null), batchRef]); // prices always come from the database
+        `INSERT INTO orders (ref, user_id, item_id, amount_kes, phone, delivery, status, delivery_mode, lat, lon, batch_ref, offer_id, list_kes) VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,$11,$12) RETURNING *`,
+        [newRef(), user.id, item.id, deals.get(Number(item.id)).price, phone, online ? '' : delivery, item.delivery_mode, online ? null : (location?.lat ?? null), online ? null : (location?.lon ?? null), batchRef, deals.get(Number(item.id)).offerId, item.price_kes]); // prices always come from the database
       made.push(o);
     }
     return { lead: made[0], total };

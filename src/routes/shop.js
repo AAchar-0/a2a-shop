@@ -53,7 +53,7 @@ shop.get('/api/items', async (req, res) => {
     where.push(sort.after(a, `${p(Number(cursor[2]))}::bigint`));
   }
   const rows = await many(
-    `SELECT i.id, i.title, i.price_kes AS price, (i.stock = 0) AS "soldOut", c.name AS category,
+    `SELECT i.id, i.title, i.price_kes AS price, (i.stock = 0) AS "soldOut", c.name AS category, c.id AS "categoryId",
             (SELECT id FROM item_images WHERE item_id = i.id ORDER BY id LIMIT 1) AS image
        FROM items i JOIN categories c ON c.id = i.category_id
       WHERE ${where.join(' AND ')} ORDER BY ${sort.order} LIMIT 25`, params);
@@ -108,7 +108,7 @@ shop.get('/media/item/:id/:variant', async (req, res) => {
 // ---------- shopping cart ----------
 shop.get('/api/cart', client, async (req, res) => {
   const rows = await many(
-    `SELECT i.id, i.title, i.price_kes AS price, i.delivery_mode AS mode, (i.stock = 0) AS "soldOut", (${VISIBLE()}) AS visible,
+    `SELECT i.id, i.title, i.price_kes AS price, i.category_id AS "categoryId", i.delivery_mode AS mode, (i.stock = 0) AS "soldOut", (${VISIBLE()}) AS visible,
             (SELECT id FROM item_images WHERE item_id = i.id ORDER BY id LIMIT 1) AS image
        FROM cart_items c JOIN items i ON i.id = c.item_id WHERE c.user_id = $1 ORDER BY c.added_at`, [req.user.id]);
   res.json(rows.map(({ visible, image, ...r }) => ({

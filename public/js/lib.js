@@ -19,6 +19,10 @@ const EYE = ['M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z', 'M12 9a3 3 0 1 
 const ICONS = {
   eye: EYE, 'eye-off': [...EYE, 'M4 4l16 16'],
   home: ['M3 11.5 12 4l9 7.5', 'M5.5 10v10h4.5v-6h4v6h4.5V10'],
+  user: ['M12 11.5a3.75 3.75 0 1 0 0-7.5 3.75 3.75 0 0 0 0 7.5z', 'M4.5 20.5c1-3.900 3.900-5.800 7.500-5.800s6.500 1.900 7.500 5.800'],
+  chat: ['M21 15a2 2 0 0 1-2 2H8l-5 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z'],
+  basket: ['M4 9h16l-1.600 10a2 2 0 0 1-2 1.700H7.600a2 2 0 0 1-2-1.700z', 'M8 9l3.200-5.500M16 9l-3.200-5.500', 'M10 13v4M14 13v4'],
+  share: ['M21 5a3 3 0 1 0-6 0 3 3 0 0 0 6 0z', 'M9 12a3 3 0 1 0-6 0 3 3 0 0 0 6 0z', 'M21 19a3 3 0 1 0-6 0 3 3 0 0 0 6 0z', 'M8.600 13.500l6.800 4M15.400 6.500l-6.800 4'],
   bell: ['M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9', 'M10.3 21a1.9 1.9 0 0 0 3.4 0'],
   cart: ['M3 4h2.2l2.3 10.6a1 1 0 0 0 1 .8h8.6a1 1 0 0 0 1-.8L19.8 7.5H6', 'M9.5 20h.01M17 20h.01'],
 };
@@ -40,6 +44,13 @@ export const session = { csrf: '', user: null };
 // The Ask AI tab is added in third place by the assistant when it is switched on.
 let tabList = [];
 let askOpen = null;
+// What shows for a person: their picture in a circle when they have one, otherwise just a person outline.
+export const profileIcon = (user) => (user?.hasAvatar ? avatar(user.id) : icon('user'));
+// An item of the top bar: an icon with its name under it (on phones, in the drop-down, they sit side by side).
+export function navItem({ href, onclick, icon: ic, label, cls = '', badge = 0, current = false }) {
+  return h(href ? 'a' : 'button', { class: `nav-item ${cls}`, href, type: href ? null : 'button', onclick, 'aria-current': current && 'page' },
+    h('span', { class: 'nav-icon' }, ic, badge ? h('span', { class: 'tab-badge' }, String(badge)) : null), h('span', { class: 'nav-label' }, label));
+}
 export const tabName = (name) => String(name || '').split(/\s+/).filter(Boolean).sort((a, b) => a.length - b.length)[0] || 'Profile';
 function markTabs() {
   const here = location.hash.replace(/^#/, '');
