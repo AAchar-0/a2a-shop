@@ -1,10 +1,12 @@
 /* Colours live in variables, so a theme is just a different set of values.
    Every colour is a single flat value.
    Light (default): white, black text, soft green = accent, soft orange = secondary. */
-:root { --bg:#fff; --surface:#f6f9f6; --ink:#111; --muted:#4d5651; --line:#dfe6e0; --accent:#9ed3ac; --accent-soft:#e6f4ea; --second:#f8c08a; --second-soft:#fdeede; --on:#111; --danger:#a3241b; --link:#1d6b39; color-scheme:light; }
-:root[data-theme="dark"] { --bg:#111613; --surface:#1a221d; --ink:#edf3ee; --muted:#a9b6ad; --line:#2d3931; --accent:#86c897; --accent-soft:#1f3326; --second:#eaa866; --second-soft:#3a2b1c; --on:#101411; --danger:#ff9a90; --link:#9bdcad; color-scheme:dark; }
+:root { --bg:#fff; --surface:#f6f9f6; --ink:#111; --muted:#4d5651; --line:#dfe6e0; --accent:#9ed3ac; --accent-soft:#e6f4ea; --second:#f8c08a; --second-soft:#fdeede; --on:#111; --danger:#a3241b; --link:#1d6b39; --thumb:#f8c08a; --foot:2.2rem; --tabs:0rem; color-scheme:light; }
+:root[data-theme="dark"] { --bg:#111613; --surface:#1a221d; --ink:#edf3ee; --muted:#a9b6ad; --line:#2d3931; --accent:#86c897; --accent-soft:#1f3326; --second:#eaa866; --second-soft:#3a2b1c; --on:#101411; --danger:#ff9a90; --link:#9bdcad; --thumb:#86c897; color-scheme:dark; }
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--ink);font:1rem/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;min-height:100vh;display:flex;flex-direction:column}
+body:has(.dock){padding-bottom:calc(var(--foot) + var(--tabs))}
+input[type=checkbox],input[type=radio]{accent-color:var(--accent)}
 main{width:100%;max-width:1140px;margin:0 auto;padding:1rem;flex:1}
 a{color:var(--link)}
 h1{font-size:clamp(1.5rem,4vw,2.2rem);margin:.5rem 0 1rem;letter-spacing:-.02em}
@@ -16,7 +18,6 @@ img{max-width:100%;display:block}
    the person's name and picture, and a menu button); the links and the theme choices live in the drop-down menu. */
 header{position:sticky;top:0;z-index:5;background:var(--bg);border-bottom:3px solid var(--accent)}
 .bar{max-width:1140px;margin:0 auto;padding:.5rem 1rem;display:flex;gap:.5rem;align-items:center;flex-wrap:wrap}
-.home{order:0}
 .brand{order:1;font-weight:800;font-size:1.3rem;color:var(--ink);text-decoration:none;margin-right:auto}
 .brand span{background:var(--second);color:var(--on);border-radius:6px;padding:0 .35rem;margin-right:.3rem}
 nav{order:2;display:flex;gap:.25rem;flex-wrap:wrap;align-items:center}
@@ -24,18 +25,14 @@ nav:empty{display:none}
 nav a{color:var(--ink);text-decoration:none;padding:.4rem .65rem;border-radius:8px}
 nav a[aria-current="page"]{background:var(--accent-soft)}
 [data-theme-toggle]{order:3}
-.who,.menu-btn,.theme-row{display:none}
-@media(min-width:901px){.menu,.menu[hidden]{display:contents}}
+.menu-btn,.theme-row,.tabbar{display:none}
+@media(min-width:901px){.menu,.menu[hidden]{display:contents}.mobile-only{display:none!important}}
 
 @media(max-width:900px){
   .bar{flex-wrap:nowrap;gap:.4rem;padding:.4rem .75rem}
   .bar>[data-theme-toggle]{display:none}
   .brand{font-size:1.15rem;white-space:nowrap;min-width:0;overflow:hidden;text-overflow:ellipsis}
-  .home{width:2.25rem;height:2.25rem}
-  .home svg{width:1.3rem;height:1.3rem}
-  .who:not([hidden]){order:2;display:flex;align-items:center;gap:.4rem;min-width:0;color:var(--ink);text-decoration:none;font-weight:600}
-  .who-name{max-width:5.5rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .who .avatar{width:32px;height:32px}
+  :root{--tabs:3.9rem}
   .menu-btn{order:3;display:grid;place-items:center;flex:none;width:2.5rem;height:2.5rem;padding:0;border:0;border-radius:8px;background:transparent;color:var(--ink)}
   .menu-btn:hover{filter:none;background:var(--accent-soft)}
   .menu-btn svg{display:block;width:1.5rem;height:1.5rem}
@@ -46,10 +43,10 @@ nav a[aria-current="page"]{background:var(--accent-soft)}
   .theme-row .icon-btn[aria-pressed="true"]{background:var(--accent-soft);border-color:var(--accent)}
   .menu nav{flex-direction:column;align-items:stretch;flex-wrap:nowrap;gap:.1rem}
   .menu nav a{padding:.65rem .75rem}
-  .menu nav .profile-link{display:none}
+  .menu nav .profile-link,.menu nav .cart-link{display:none}
   /* The header's bottom border is the scroll progress bar. */
   header{border-bottom-color:var(--line)}
-  header::after{content:"";position:absolute;left:0;bottom:-3px;width:100%;height:3px;background:var(--second);transform-origin:left center;transform:scaleX(var(--scroll-progress,0));will-change:transform;pointer-events:none}
+  header::after{content:"";position:absolute;left:0;bottom:-3px;width:100%;height:3px;background:var(--thumb);transform-origin:left center;transform:scaleX(var(--scroll-progress,0));will-change:transform;pointer-events:none}
   html.progress-scroll{scrollbar-width:none}
   html.progress-scroll::-webkit-scrollbar{display:none;width:0;height:0}
 }
@@ -153,7 +150,27 @@ label{display:block;font-weight:600;margin:.7rem 0 .25rem}
 .note{border:2px solid var(--danger);border-radius:12px;padding:.6rem .9rem;margin:1rem 1rem 0;background:var(--surface);overflow-wrap:anywhere}
 .qr{width:200px;height:200px;background:#fff;border-radius:8px}
 code{background:var(--second-soft);border-radius:6px;padding:.1rem .35rem;overflow-wrap:anywhere}
-footer{border-top:1px solid var(--line);padding:1.2rem 1rem;text-align:center;color:var(--muted)}
+/* Fixed at the bottom: the quick bar (phones only) and, under it, a one-line footer. */
+.dock{position:fixed;left:0;right:0;bottom:0;z-index:12;background:var(--bg)}
+footer{height:var(--foot);display:flex;align-items:center;justify-content:center;white-space:nowrap;overflow:hidden;margin:0;padding:0 .5rem;border-top:1px solid var(--line);font-size:.8rem;color:var(--muted)}
+footer a{padding:.5rem .25rem}
+.tab{flex:1;min-width:0;max-width:6.5rem;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:.15rem;height:100%;padding:.25rem 0;border:0;border-radius:0;background:transparent;color:var(--muted);font-size:.68rem;font-weight:600;text-decoration:none}
+.tab:hover{filter:none;background:transparent}
+.tab[aria-current="page"]{color:var(--link)}
+.tab-icon{position:relative;width:1.7rem;height:1.7rem;display:grid;place-items:center}
+.tab-icon svg,.tab-icon img{width:1.5rem;height:1.5rem}
+.tab .avatar{width:1.7rem;height:1.7rem}
+.tab-label{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tab-badge{position:absolute;top:-.25rem;right:-.6rem;min-width:1.05rem;height:1.05rem;padding:0 .25rem;border-radius:1rem;background:var(--second);color:var(--on);font-size:.62rem;line-height:1.05rem;text-align:center}
+.nav-act{display:block;width:100%;text-align:left;background:transparent;border:0;border-radius:8px;padding:.65rem .75rem;color:var(--ink);font-weight:400}
+.nav-act:hover{filter:none;background:var(--accent-soft)}
+.danger-text{color:var(--danger)}
+@media(max-width:900px){
+  .tabbar{display:flex;justify-content:space-around;height:calc(var(--tabs));background:var(--bg);border-top:1px solid var(--line)}
+  footer{font-size:.66rem}
+  footer a{padding:.6rem .4rem}
+  .assistant-cat,.assistant-hint{display:none}
+}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
 .thumbs.soldout button{position:relative}
 .thumbs.soldout button::after{content:"SOLD";position:absolute;inset:0;display:grid;place-items:center;color:#fff;font-size:.75rem;font-weight:800;background:rgba(0,0,0,.35)}
@@ -162,7 +179,7 @@ footer{border-top:1px solid var(--line);padding:1.2rem 1rem;text-align:center;co
    keep their normal scrolling. There is no track: just a round handle with the A2A logo. */
 html.custom-scroll{scrollbar-width:none}
 html.custom-scroll::-webkit-scrollbar{display:none;width:0;height:0}
-.scroll-thumb{position:fixed;top:0;right:4px;width:40px;height:40px;padding:4px;z-index:20;background:var(--second);border-radius:50% 50% 0 50%;cursor:grab;touch-action:none;user-select:none;will-change:transform}
+.scroll-thumb{position:fixed;top:0;right:4px;width:40px;height:40px;padding:4px;z-index:20;background:var(--thumb);border-radius:50% 50% 0 50%;cursor:grab;touch-action:none;user-select:none;will-change:transform}
 .scroll-thumb[hidden]{display:none}
 .scroll-thumb-logo{display:block;width:100%;height:100%;border-radius:50%;background:url(/img/favicon.svg) center/cover no-repeat}
 html.scroll-dragging{user-select:none;cursor:grabbing}
@@ -181,13 +198,12 @@ html.scroll-dragging .scroll-thumb{cursor:grabbing}
 .pick{display:grid;place-items:center;margin:0;cursor:pointer}
 .pick input{width:1.3rem;height:1.3rem;padding:0;margin:0}
 .cart-row.picked{border-color:var(--accent)}
-.cart-bar{position:sticky;bottom:0;z-index:4;margin-top:1rem;padding:.7rem 0;background:var(--bg);border-top:1px solid var(--line)}
+.cart-bar{position:sticky;bottom:calc(var(--foot) + var(--tabs));z-index:4;margin-top:1rem;padding:.7rem 0;background:var(--bg);border-top:1px solid var(--line)}
 .cart-bar>*{margin:.2rem 0}
 /* Phones: keep the pay buttons clear of the assistant in the bottom right corner. */
-@media(max-width:900px){.cart-bar{padding-right:10rem}}
 
 /* The assistant: a cat button in the bottom corner. */
-.assistant{position:fixed;right:1rem;bottom:1rem;z-index:15;display:flex;flex-direction:column;align-items:flex-end;gap:.5rem;pointer-events:none}
+.assistant{position:fixed;right:1rem;bottom:calc(var(--foot) + var(--tabs) + .6rem);z-index:15;display:flex;flex-direction:column;align-items:flex-end;gap:.5rem;pointer-events:none}
 html.custom-scroll .assistant{right:56px}
 html.custom-scroll .assistant-panel{width:min(22rem,calc(100vw - 5rem))}
 .assistant>*{pointer-events:auto}
@@ -201,7 +217,6 @@ html.custom-scroll .assistant-panel{width:min(22rem,calc(100vw - 5rem))}
 .assistant-panel[hidden]{display:none}
 .assistant-panel .chat{max-height:40vh}
 .assistant-panel p{margin:.4rem 0}
-footer{padding-bottom:6.5rem}
 
 /* Admin roles and performance. */
 .roles{display:flex;gap:.8rem;flex-wrap:wrap;align-items:center;margin-top:.5rem}

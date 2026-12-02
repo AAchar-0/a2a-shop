@@ -1,5 +1,5 @@
 // The assistant with the cat face. The conversation lives only on this page and is gone when it is closed.
-import { h, api } from './lib.js';
+import { h, api, setAskTab } from './lib.js';
 
 export async function startAssistant() {
   const state = await api('/api/assistant').catch(() => null);
@@ -51,5 +51,6 @@ export async function startAssistant() {
   window.addEventListener('hashchange', () => { panel.hidden = true; }); // out of the way on a new page
   bubble.textContent = state.offHours ? 'It is off hours. I can help you: ask the assistant.' : 'Ask the assistant for help';
   document.body.append(h('div', { class: 'assistant' }, panel, bubble, cat, hint));
+  setAskTab(() => open(panel.hidden)); // on phones the cat lives in the bottom bar
   setTimeout(() => { bubble.hidden = true; }, 12000); // get out of the way of the page
 }

@@ -16,7 +16,7 @@
   // The handle travels below the sticky header, so it never covers the header buttons.
   const bounds = () => {
     const top = (document.querySelector('header')?.offsetHeight || 0) + GAP;
-    const bottom = window.innerHeight - (thumb?.offsetHeight || 40) - GAP;
+    const bottom = window.innerHeight - (document.querySelector('.dock')?.offsetHeight || 0) - (thumb?.offsetHeight || 40) - GAP;
     return { top, bottom: Math.max(top, bottom) };
   };
 

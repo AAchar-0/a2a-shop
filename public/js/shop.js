@@ -1,5 +1,5 @@
 // The customer side. The part of the address after "#" chooses the page.
-import { h, api, session, money, when, form, field, act, avatar, footer, chatBox, codeField, foreign, SIGNS, ratesCredit, locationLinks } from './lib.js';
+import { h, api, session, money, when, form, field, act, avatar, footer, chatBox, codeField, foreign, SIGNS, ratesCredit, locationLinks, icon, tabbar, tabName } from './lib.js';
 import { startAssistant } from './assistant.js';
 import { openViewer } from './viewer.js';
 
@@ -19,7 +19,6 @@ async function refreshMe() {
   const me = await api('/api/me');
   session.user = me.user;
   session.csrf = me.csrf || '';
-  document.querySelector('header .home').hidden = !me.user; // the home icon is for signed-in people
   live?.close();
   live = null;
   if (me.user) {
@@ -28,17 +27,26 @@ async function refreshMe() {
     live.onopen = () => onLive();
   }
 }
-const who = document.getElementById('who');
 async function drawNav() {
   const link = (hash, text) => h('a', { href: hash, 'aria-current': location.hash.startsWith(hash) && 'page' }, text);
-  who.hidden = !session.user;
-  if (!session.user) return nav.replaceChildren(link('#/login', 'Sign in'), link('#/register', 'Create account'));
-  // On small screens the name and picture stay in the top row; the same link inside the menu is hidden there.
-  who.replaceChildren(h('span', { class: 'who-name' }, session.user.name.split(' ')[0]), avatar(session.user.hasAvatar && session.user.id));
+  const tabs = (cartCount) => tabbar([
+    { label: 'Home', icon: icon('home'), href: '#/', match: (p) => p === '' || p === '/' },
+    { label: 'Cart', icon: icon('cart'), badge: cartCount, href: session.user ? '#/cart' : '#/login', match: (p) => p.startsWith('/cart') },
+    { label: session.user ? tabName(session.user.name) : 'Profile', icon: avatar(session.user?.hasAvatar && session.user.id), href: session.user ? '#/account' : '#/login', match: (p) => p.startsWith('/account') || (!session.user && p.startsWith('/login')) },
+  ]);
+  if (!session.user) { tabs(0); return nav.replaceChildren(link('#/login', 'Sign in'), link('#/register', 'Create account')); }
   const { unread } = await api('/api/chat/unread').catch(() => ({ unread: 0 }));
   const cart = await api('/api/cart').catch(() => []);
-  nav.replaceChildren(link('#/cart', cart.length ? `Cart (${cart.length})` : 'Cart'), link('#/chat', unread ? `Chat (${unread})` : 'Chat'), link('#/orders', 'My orders'),
-    h('a', { href: '#/account', class: 'row profile-link' }, avatar(session.user.hasAvatar && session.user.id), session.user.name.split(' ')[0]));
+  tabs(cart.length);
+  // On phones Cart and Profile are in the bottom bar, so they are hidden here; Share and Sign out are added.
+  const share = h('button', { type: 'button', class: 'nav-act mobile-only', onclick: async (e) => {
+    const b = e.currentTarget;
+    const data = { title: 'A2A Shop', url: location.origin + '/' };
+    try { if (navigator.share) await navigator.share(data); else { await navigator.clipboard.writeText(data.url); b.textContent = 'Link copied'; setTimeout(() => { b.textContent = 'Share shop'; }, 2000); } } catch { /* cancelled */ }
+  } }, 'Share shop');
+  const out = h('button', { type: 'button', class: 'nav-act mobile-only danger-text', onclick: async () => { await api('/api/auth/logout', { method: 'POST' }); await refreshMe(); go('#/'); drawNav(); } }, 'Sign out');
+  nav.replaceChildren(h('a', { href: '#/cart', class: 'cart-link', 'aria-current': location.hash.startsWith('#/cart') && 'page' }, cart.length ? `Cart (${cart.length})` : 'Cart'), link('#/chat', unread ? `Chat (${unread})` : 'Chat'), link('#/orders', 'My orders'),
+    h('a', { href: '#/account', class: 'row profile-link' }, avatar(session.user.hasAvatar && session.user.id), tabName(session.user.name)), share, out);
 }
 
 const card = (i) => h('a', { class: 'card', href: `#/item/${i.id}` },

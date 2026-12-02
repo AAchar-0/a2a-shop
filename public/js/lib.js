@@ -16,7 +16,11 @@ export function h(tag, props = {}, ...children) {
 // Small line icons, built as real SVG elements (never from text), so the strict page policy allows them.
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const EYE = ['M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z', 'M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z'];
-const ICONS = { eye: EYE, 'eye-off': [...EYE, 'M4 4l16 16'] };
+const ICONS = {
+  eye: EYE, 'eye-off': [...EYE, 'M4 4l16 16'],
+  home: ['M3 11.5 12 4l9 7.5', 'M5.5 10v10h4.5v-6h4v6h4.5V10'],
+  cart: ['M3 4h2.2l2.3 10.6a1 1 0 0 0 1 .8h8.6a1 1 0 0 0 1-.8L19.8 7.5H6', 'M9.5 20h.01M17 20h.01'],
+};
 export function icon(name) {
   const svg = document.createElementNS(SVG_NS, 'svg');
   const attrs = { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': '2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true', focusable: 'false' };
@@ -30,6 +34,36 @@ export function icon(name) {
 }
 
 export const session = { csrf: '', user: null };
+
+// The bar fixed at the bottom of phone screens. Each tab: { label, icon, href | onclick, badge, match(hash) }.
+// The Ask AI tab is added in third place by the assistant when it is switched on.
+let tabList = [];
+let askOpen = null;
+export const tabName = (name) => String(name || '').split(/\s+/).filter(Boolean).sort((a, b) => a.length - b.length)[0] || 'Profile';
+function markTabs() {
+  const here = location.hash.replace(/^#/, '');
+  document.querySelectorAll('#tabbar .tab').forEach((el, i) => {
+    const t = el.__tab;
+    if (t?.match && t.match(here)) el.setAttribute('aria-current', 'page'); else el.removeAttribute('aria-current');
+  });
+}
+function drawTabs() {
+  const bar = document.getElementById('tabbar');
+  if (!bar) return;
+  const all = [...tabList];
+  if (askOpen && all.length) all.splice(Math.min(2, all.length - 1), 0, { label: 'Ask AI', id: 'ask-ai', icon: h('img', { src: '/img/cat.svg', alt: '' }), onclick: askOpen });
+  bar.replaceChildren(...all.map((t) => {
+    const el = h(t.href ? 'a' : 'button', { class: 'tab', id: t.id, href: t.href, type: t.href ? null : 'button', onclick: t.onclick },
+      h('span', { class: 'tab-icon' }, t.icon, t.badge ? h('span', { class: 'tab-badge' }, String(t.badge)) : null),
+      h('span', { class: 'tab-label' }, t.label));
+    el.__tab = t;
+    return el;
+  }));
+  markTabs();
+}
+export function tabbar(tabs) { tabList = tabs; drawTabs(); }
+export function setAskTab(open) { askOpen = open; drawTabs(); }
+window.addEventListener('hashchange', markTabs);
 
 export async function api(path, { method = 'GET', body, file } = {}) {
   const headers = { 'x-requested-with': 'a2a' };

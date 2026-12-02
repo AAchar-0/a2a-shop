@@ -1,5 +1,5 @@
 // The admin side. The server checks every action; hiding a button here is only for convenience.
-import { h, api, session, money, when, form, field, act, avatar, footer, chatBox, codeField, foreign, SIGNS, ratesCredit, locationLinks } from './lib.js';
+import { h, api, session, money, when, form, field, act, avatar, footer, chatBox, codeField, foreign, SIGNS, ratesCredit, locationLinks, icon, tabbar, tabName } from './lib.js';
 
 const view = document.getElementById('view');
 const ROLES = [['items', 'Items'], ['chats', 'Chats'], ['delivery', 'Delivery'], ['payments', 'Payments']];
@@ -7,12 +7,11 @@ const ROLES = [['items', 'Items'], ['chats', 'Chats'], ['delivery', 'Delivery'],
 const can = (...roles) => session.user.role === 'owner' || !session.user.roles.length || roles.some((r) => session.user.roles.includes(r));
 const isOwner = () => session.user.role === 'owner';
 const nav = document.getElementById('nav');
-const who = document.getElementById('who');
-// On small screens the name and picture stay in the top row; the same link inside the menu is hidden there.
-const drawWho = () => {
-  who.hidden = !session.user;
-  if (session.user) who.replaceChildren(h('span', { class: 'who-name' }, session.user.name.split(' ')[0]), avatar(session.user.hasAvatar && session.user.id));
-};
+// Home and Profile sit in the bar at the bottom of phone screens.
+const drawWho = () => tabbar(session.user ? [
+  { label: 'Home', icon: icon('home'), href: '#/', match: (p) => p === '' || p === '/' },
+  { label: tabName(session.user.name), icon: avatar(session.user.hasAvatar && session.user.id), href: '#/profile', match: (p) => p.startsWith('/profile') },
+] : []);
 let live;
 let onLive = () => {};
 const banner = h('p', { class: 'safety mode', hidden: true }, 'View only mode: you can look at everything, but you cannot publish or change the live shop.');
@@ -413,7 +412,8 @@ async function route() {
   const links = [can('items') && ['items', 'Items'], isOwner() && ['categories', 'Categories'], can('delivery', 'payments') && ['orders', 'Orders'], can('chats') && ['chats', 'Chats'],
     ...(isOwner() ? [['team', 'Admins'], ['performance', 'Performance'], ['activity', 'Activity']] : []), ['profile', 'Profile']].filter(Boolean);
   const name = asked || links[0][0];
-  nav.replaceChildren(...links.map(([r, t]) => h('a', { href: `#/${r}`, 'aria-current': r === name && 'page', class: r === 'profile' && 'profile-link' }, t)));
+  nav.replaceChildren(...links.map(([r, t]) => h('a', { href: `#/${r}`, 'aria-current': r === name && 'page', class: r === 'profile' && 'profile-link' }, t)),
+    h('button', { type: 'button', class: 'nav-act mobile-only danger-text', onclick: async () => { await api('/api/admin/auth/logout', { method: 'POST' }); await start(); } }, 'Sign out'));
   drawWho();
   try { await (Object.hasOwn(routes, name) ? routes[name] : routes[links[0][0]])(arg); }
   catch (e) {
@@ -427,7 +427,6 @@ async function start() {
   session.csrf = me.csrf || '';
   session.user = me.user && !me.setupRequired ? me.user : null;
   live?.close();
-  document.querySelector('header .home').hidden = !session.user;
   drawWho();
   await drawNotes();
   if (me.user && me.setupRequired) { nav.replaceChildren(); return setupTwoStep(); }
