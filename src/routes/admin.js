@@ -1,7 +1,7 @@
 // Everything on the admin side. Each route states who may use it: "staff" or "owner".
 import express, { Router } from 'express';
 import { query, one, many, tx } from '../db.js';
-import { staff, owner, audit, needs, can, checkRole, ROLES } from '../auth.js';
+import { staff, owner, audit, needs, can, checkRole, ROLES, GROUPS } from '../auth.js';
 import { limit } from '../security/http.js';
 import * as v from '../security/validate.js';
 import { productImages } from '../images.js';
@@ -11,6 +11,7 @@ import { imageUrl, threadMessages, afterParam } from './shop.js';
 import { getRates } from '../rates.js';
 import { ONLINE_ADMIN, beat, shareOut, recordMissed } from '../turns.js';
 import { performance } from '../performance.js';
+import { assignWaiting } from '../delivery.js';
 
 export const admin = Router();
 const upload = express.raw({ type: ['image/jpeg', 'image/png', 'image/webp'], limit: '8mb' });
@@ -210,9 +211,12 @@ admin.get('/api/admin/orders', needs('delivery', 'payments'), async (req, res) =
   const filter = req.query.open ? `(o.status IN ('review','refund_due') OR (o.status = 'paid' AND o.fulfilled_at IS NULL))` : 'true';
   const rows = await many(
     `SELECT o.id, o.ref, o.status, o.amount_kes AS amount, o.phone, o.delivery, coalesce(o.receipt, (SELECT l.receipt FROM orders l WHERE l.batch_ref = o.batch_ref AND l.receipt IS NOT NULL LIMIT 1)) AS receipt, o.note, o.created_at AS "createdAt",
-            o.fulfilled_at AS "fulfilledAt", o.delivery_mode AS mode, o.lat, o.lon, i.title, u.name AS customer, u.id AS "clientId"
-       FROM orders o JOIN items i ON i.id = o.item_id JOIN users u ON u.id = o.user_id
-      WHERE o.id < $1 AND ${filter} ORDER BY o.id DESC LIMIT ${req.query.open ? 500 : 50}`, [before]);
+            o.fulfilled_at AS "fulfilledAt", o.delivery_mode AS mode, o.lat, o.lon, i.title, u.name AS customer, u.id AS "clientId",
+            o.dispatch, o.handler_id AS "handlerId", hd.name AS handler, dl.name AS deliverer, o.code_tries AS "codeTries"
+       FROM orders o JOIN items i ON i.id = o.item_id JOIN users u ON u.id = o.user_id LEFT JOIN users hd ON hd.id = o.handler_id LEFT JOIN users dl ON dl.id = o.deliverer_id
+      WHERE o.id < $1 AND ${filter}
+        AND (o.dispatch NOT IN ('out','delivered') OR o.handler_id = $2 OR $3) -- once an order has left the shop, only its admin, supervisors and the main admin see it
+      ORDER BY o.id DESC LIMIT ${req.query.open ? 500 : 50}`, [before, req.user.id, req.user.role === 'owner']);
   // View only admins see what was sold, never who bought it. The details are removed here, on the server.
   res.json(req.user.view_only ? rows.map(({ phone, delivery, receipt, note, customer, clientId, lat, lon, ...rest }) => rest) : rows);
 });
@@ -319,25 +323,31 @@ admin.get('/api/admin/events', staff, async (req, res) => {
   await beat(req.user.id);
   openStream(req, res, () => beat(req.user.id).catch((e) => console.error('online signal:', e.message)));
   shareOut().catch((e) => console.error('chat turns:', e.message));
+  assignWaiting().catch((e) => console.error('order hand-out:', e.message));
 });
 
 // ---------- main admin only ----------
 admin.get('/api/admin/staff', owner, async (req, res) => {
-  res.json(await many(`SELECT id, name, email, role, status, view_only AS "viewOnly", roles, totp_enabled AS "twoStep", (email_verified_at IS NOT NULL) AS confirmed, created_at AS "createdAt" FROM users WHERE kind = 'staff' ORDER BY id LIMIT 500`));
+  res.json(await many(`SELECT id, name, email, role, status, view_only AS "viewOnly", roles, sectors, totp_enabled AS "twoStep", (email_verified_at IS NOT NULL) AS confirmed, created_at AS "createdAt" FROM users WHERE kind = 'staff' ORDER BY id LIMIT 500`));
 });
 // Which parts of the shop an admin works on. Nothing ticked means all of them.
 admin.put('/api/admin/staff/:id/roles', owner, async (req, res) => {
   const userId = v.id(req.params.id);
   const given = req.body.roles;
-  if (!Array.isArray(given) || given.some((r) => !ROLES.includes(r))) throw new v.HttpError(400, 'Unknown role');
-  const roles = ROLES.filter((r) => given.includes(r));
+  if (!Array.isArray(given) || given.some((r) => ![...ROLES, ...GROUPS].includes(r))) throw new v.HttpError(400, 'Unknown role');
+  const roles = [...ROLES, ...GROUPS].filter((r) => given.includes(r));
+  if (roles.some((r) => GROUPS.includes(r)) && roles.length > 1) throw new v.HttpError(400, 'A supervisor or a deliverer cannot have any other role.');
+  // Sectors (item categories) only matter to admins who prepare orders.
+  const sectorsGiven = Array.isArray(req.body.sectors) ? req.body.sectors.map((n) => v.id(n)) : [];
+  const sectors = roles.length && !roles.includes('delivery') ? [] : sectorsGiven;
+  if (sectors.length && (await one('SELECT count(*)::int AS n FROM categories WHERE id = ANY($1)', [sectors])).n !== new Set(sectors).size) throw new v.HttpError(400, 'Unknown sector');
   await tx(async (db) => {
-    const done = await db.query(`UPDATE users SET roles = $2 WHERE id = $1 AND kind = 'staff' AND role = 'admin' AND status <> 'removed'`, [userId, roles]);
+    const done = await db.query(`UPDATE users SET roles = $2, sectors = $3 WHERE id = $1 AND kind = 'staff' AND role = 'admin' AND status <> 'removed'`, [userId, roles, [...new Set(sectors)]]);
     if (!done.rowCount) throw changed();
     // Without the chats role, their chats go to someone else.
     if (roles.length && !roles.includes('chats')) await db.query('UPDATE threads SET assigned_to = NULL WHERE assigned_to = $1', [userId]);
   });
-  await audit(req, 'admin.roles', `${userId}: ${roles.join(', ') || 'all'}`);
+  await audit(req, 'admin.roles', `${userId}: ${roles.join(', ') || 'all'}${sectors.length ? ` · sectors ${sectors.join(',')}` : ''}`);
   await shareOut();
   res.sendStatus(204);
 });

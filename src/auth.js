@@ -93,6 +93,8 @@ export const owner = requireKind('staff', { owner: true });
 
 // What an admin may work on. No roles ticked means all of them; the main admin always has all.
 export const ROLES = ['items', 'chats', 'delivery', 'payments'];
+// Supervisors and deliverers are groups of their own: someone in one of them has no other role.
+export const GROUPS = ['supervisor', 'deliverer'];
 export const can = (user, ...roles) => user.role === 'owner' || !user.roles.length || roles.some((r) => user.roles.includes(r));
 export function checkRole(user, ...roles) {
   if (!can(user, ...roles)) throw new HttpError(403, 'The main admin has not given you this role.');

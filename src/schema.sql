@@ -252,3 +252,50 @@ BEGIN
   END IF;
 END $$;
 CREATE INDEX IF NOT EXISTS orders_batch ON orders (batch_ref) WHERE batch_ref IS NOT NULL;
+
+-- Deliveries. A supervisor or a deliverer has that one group only (never mixed with other roles).
+-- Orders admins can be given sectors (item categories); empty means every sector.
+-- dispatch: none (not delivered by us) > new (waiting for the admin) > ready (waiting for a deliverer)
+--           > assigned (a deliverer took it; the admin enters the code) > out (left the shop) > delivered.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                  WHERE table_schema = current_schema() AND table_name = 'orders' AND column_name = 'dispatch') THEN
+    ALTER TABLE users DROP CONSTRAINT IF EXISTS users_roles_check;
+    ALTER TABLE users ADD CONSTRAINT users_roles_check CHECK (roles <@ ARRAY['items','chats','delivery','payments','supervisor','deliverer']
+      AND (NOT roles && ARRAY['supervisor','deliverer'] OR cardinality(roles) = 1));
+    ALTER TABLE users ADD COLUMN sectors bigint[] NOT NULL DEFAULT '{}';
+    ALTER TABLE users ADD COLUMN lat double precision CHECK (lat BETWEEN -90 AND 90);
+    ALTER TABLE users ADD COLUMN lon double precision CHECK (lon BETWEEN -180 AND 180);
+    ALTER TABLE users ADD COLUMN located_at timestamptz;
+    ALTER TABLE orders ADD COLUMN dispatch text NOT NULL DEFAULT 'none' CHECK (dispatch IN ('none','new','ready','assigned','out','delivered'));
+    ALTER TABLE orders ADD COLUMN handler_id bigint REFERENCES users;
+    ALTER TABLE orders ADD COLUMN deliverer_id bigint REFERENCES users;
+    ALTER TABLE orders ADD COLUMN code_nonce text;
+    ALTER TABLE orders ADD COLUMN code_tries int NOT NULL DEFAULT 0;
+    ALTER TABLE orders ADD COLUMN ready_at timestamptz;
+    ALTER TABLE orders ADD COLUMN assigned_at timestamptz;
+    ALTER TABLE orders ADD COLUMN left_at timestamptz;
+    ALTER TABLE orders ADD COLUMN delivered_at timestamptz;
+  END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS orders_dispatch ON orders (dispatch) WHERE dispatch NOT IN ('none','delivered');
+CREATE TABLE IF NOT EXISTS notifications (
+  id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  user_id    bigint NOT NULL REFERENCES users ON DELETE CASCADE,
+  title      text NOT NULL,
+  body       text NOT NULL DEFAULT '',
+  link       text NOT NULL DEFAULT '',
+  read_at    timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS notifications_user ON notifications (user_id, id DESC);
+-- The chat between a customer and the deliverer carrying their order.
+CREATE TABLE IF NOT EXISTS order_messages (
+  id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  order_id   bigint NOT NULL REFERENCES orders ON DELETE CASCADE,
+  sender_id  bigint NOT NULL REFERENCES users,
+  body       text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS order_messages_order ON order_messages (order_id, id);

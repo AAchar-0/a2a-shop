@@ -173,7 +173,7 @@ shop.post('/api/orders/batch', client, limit('order', 10, 600), async (req, res)
 });
 
 // The receipt of a payment made for several items is kept on the first order of the group; every order shows it.
-const ORDER_FIELDS = `o.ref, o.status, o.amount_kes AS amount, coalesce(o.receipt, (SELECT l.receipt FROM orders l WHERE l.batch_ref = o.batch_ref AND l.receipt IS NOT NULL LIMIT 1)) AS receipt, o.created_at AS "createdAt", o.fulfilled_at AS "fulfilledAt", i.id AS "itemId", i.title, o.delivery_mode AS mode, o.delivery, o.lat, o.lon`;
+const ORDER_FIELDS = `o.ref, o.status, o.amount_kes AS amount, coalesce(o.receipt, (SELECT l.receipt FROM orders l WHERE l.batch_ref = o.batch_ref AND l.receipt IS NOT NULL LIMIT 1)) AS receipt, o.created_at AS "createdAt", o.fulfilled_at AS "fulfilledAt", i.id AS "itemId", i.title, o.delivery_mode AS mode, o.delivery, o.lat, o.lon, o.dispatch`;
 shop.get('/api/orders', client, async (req, res) => {
   res.json(await many(`SELECT ${ORDER_FIELDS} FROM orders o JOIN items i ON i.id = o.item_id WHERE o.user_id = $1 ORDER BY o.id DESC LIMIT 50`, [req.user.id]));
 });

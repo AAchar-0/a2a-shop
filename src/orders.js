@@ -7,6 +7,7 @@ import { randomToken } from './security/crypto.js';
 import { stkPush, stkQuery } from './mpesa.js';
 import { publish } from './events.js';
 import { giveTurn } from './turns.js';
+import { enterDispatch } from './delivery.js';
 
 export const VISIBLE = (a = 'i') => `${a}.status = 'published' AND (${a}.sold_out_at IS NULL OR ${a}.sold_out_at > now() - make_interval(days => ${Number(config.soldOutDays)}))`;
 
@@ -171,6 +172,7 @@ async function settleOne(db, orderId, receipt) {
   await db.query(`UPDATE orders SET status = 'paid', holds_stock = false, receipt = coalesce($2, receipt), paid_at = now(), note = '' WHERE id = $1`, [order.id, receipt]);
   await postMessage(db, { clientId: order.user_id, fromStaff: true, itemId: item.id, body: `Payment received for "${item.title}" (order ${order.ref}). ${order.delivery_mode === 'online' ? 'We will send it to you here in chat.' : 'We will arrange delivery with you here.'}` });
   await db.query('DELETE FROM cart_items WHERE user_id = $1 AND item_id = $2', [order.user_id, order.item_id]);
+  if (order.delivery_mode === 'physical') await enterDispatch(db, order.id); // goes to the admin of its sector
 }
 
 const toReview = (orderId, note) => query(`UPDATE orders SET status = 'review', note = $2 WHERE (id = $1 OR (batch_ref IS NOT NULL AND batch_ref = (SELECT batch_ref FROM orders WHERE id = $1))) AND status IN ('pending','failed')`, [orderId, note]);

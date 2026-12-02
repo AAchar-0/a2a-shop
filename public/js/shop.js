@@ -1,5 +1,6 @@
 // The customer side. The part of the address after "#" chooses the page.
-import { h, api, session, money, when, form, field, act, avatar, footer, chatBox, codeField, foreign, SIGNS, ratesCredit, locationLinks, icon, tabbar, tabName } from './lib.js';
+import { h, api, session, money, when, form, field, act, avatar, footer, chatBox, codeField, foreign, SIGNS, ratesCredit, locationLinks, icon, tabbar, tabName, mapBox } from './lib.js';
+import { createBell } from './bell.js';
 import { startAssistant } from './assistant.js';
 import { openViewer } from './viewer.js';
 
@@ -8,6 +9,8 @@ const nav = document.getElementById('nav');
 let config = {};
 let live;            // live-update connection
 let onLive = () => {};
+const bell = createBell('/api/notifications');
+let pollTimer = null;
 let page = 0;        // changes on navigation, so old timers stop
 let aboutItem = null;
 const filters = { q: '', category: '', sort: 'new' };
@@ -34,7 +37,8 @@ async function drawNav() {
     { label: 'Cart', icon: icon('cart'), badge: cartCount, href: session.user ? '#/cart' : '#/login', match: (p) => p.startsWith('/cart') },
     { label: session.user ? tabName(session.user.name) : 'Profile', icon: avatar(session.user?.hasAvatar && session.user.id), href: session.user ? '#/account' : '#/login', match: (p) => p.startsWith('/account') || (!session.user && p.startsWith('/login')) },
   ]);
-  if (!session.user) { tabs(0); return nav.replaceChildren(link('#/login', 'Sign in'), link('#/register', 'Create account')); }
+  if (!session.user) { tabs(0); bell.show(false); return nav.replaceChildren(link('#/login', 'Sign in'), link('#/register', 'Create account')); }
+  bell.show(true);
   const { unread } = await api('/api/chat/unread').catch(() => ({ unread: 0 }));
   const cart = await api('/api/cart').catch(() => []);
   tabs(cart.length);
@@ -180,48 +184,56 @@ async function item(id) {
 function confirmDelivery(data, f) {
   return new Promise((resolve) => {
     let location = null;
-    const map = h('div', { class: 'map' });
-    const said = h('p', { class: 'muted', 'aria-live': 'polite' });
-    const retry = h('button', { type: 'button', class: 'ghost', onclick: () => locate() }, 'Try location again');
-    const ok = h('button', { type: 'button', onclick: () => finish({ location }) }, 'Confirm and pay');
+    let confirmed = false;
+    const map = h('div', {});
+    const said = h('p', { class: 'muted', 'aria-live': 'polite' }, 'Optional: share your live location so the deliverer can find you easily.');
+    const near = h('p', { class: 'place', 'aria-live': 'polite' });
+    const use = h('button', { type: 'button', class: 'second', onclick: () => locate() }, 'Use my live location');
+    const sure = h('button', { type: 'button', hidden: true, onclick: () => {
+      confirmed = true;
+      sure.hidden = true;
+      said.textContent = 'Location confirmed. The shop and your deliverer will see it with your order.';
+      ok.textContent = 'Confirm and pay';
+    } }, 'Confirm to use this location');
+    const ok = h('button', { type: 'button', onclick: () => finish({ location: confirmed ? location : null }) }, 'Pay without location');
     const box = h('dialog', { class: 'confirm', 'aria-labelledby': 'confirm-title' },
       h('h2', { id: 'confirm-title' }, 'Confirm delivery details'),
       h('p', {}, h('strong', {}, data.title), ` · ${money(data.price)}`),
       h('p', {}, `M-Pesa phone: ${f.phone}`), h('p', { class: 'pre' }, `Deliver to: ${f.delivery}`),
-      map, said, h('div', { class: 'row actions' }, ok, h('button', { type: 'button', class: 'ghost', onclick: () => finish(null) }, 'Back'), retry));
+      map, near, said, h('div', { class: 'row actions' }, sure, ok, use, h('button', { type: 'button', class: 'ghost', onclick: () => finish(null) }, 'Back')));
     function finish(result) { box.close(); box.remove(); window.removeEventListener('hashchange', leave); resolve(result); }
     const leave = () => finish(null);
-    function failed() {
-      said.textContent = 'We could not get your location. Allow location in your browser and try again, or continue with the written details only.';
-      ok.textContent = 'Pay without location';
-      ok.disabled = false;
-      retry.hidden = false;
-    }
     function locate() {
       location = null;
+      confirmed = false;
       map.replaceChildren();
-      retry.hidden = true;
-      ok.disabled = true;
+      near.textContent = '';
+      sure.hidden = true;
+      ok.textContent = 'Pay without location';
+      use.disabled = true;
       said.textContent = 'Finding your location. Allow it if your browser asks.';
+      const failed = () => {
+        use.disabled = false;
+        use.textContent = 'Try location again';
+        said.textContent = 'We could not get your location. Allow location in your browser and try again, or pay with the written details only.';
+      };
       if (!navigator.geolocation) return failed();
-      navigator.geolocation.getCurrentPosition(({ coords }) => {
+      navigator.geolocation.getCurrentPosition(async ({ coords }) => {
         const lat = Number(coords.latitude.toFixed(6));
         const lon = Number(coords.longitude.toFixed(6));
         location = { lat, lon };
-        const area = [lon - 0.005, lat - 0.003, lon + 0.005, lat + 0.003].map((n) => n.toFixed(6)).join(',');
-        map.replaceChildren(h('iframe', { title: 'Map of your location', sandbox: 'allow-scripts allow-same-origin',
-          src: `https://www.openstreetmap.org/export/embed.html?bbox=${encodeURIComponent(area)}&layer=mapnik&marker=${lat}%2C${lon}` }), locationLinks(lat, lon));
-        said.textContent = `This is where you are now (accurate to about ${Math.round(coords.accuracy)} m). The shop will see it with your order.`;
-        ok.textContent = 'Confirm and pay';
-        ok.disabled = false;
-        retry.hidden = false;
+        map.replaceChildren(mapBox(lat, lon), locationLinks(lat, lon));
+        said.textContent = `This is where you are now (accurate to about ${Math.round(coords.accuracy)} m). Check it, then confirm.`;
+        use.disabled = false;
+        use.textContent = 'Find again';
+        sure.hidden = false;
+        try { const p = await api(`/api/place?lat=${lat}&lon=${lon}`); if (p.name && location) near.textContent = `Nearest place: ${p.name}`; } catch { /* the map is enough */ }
       }, failed, { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 });
     }
     box.addEventListener('cancel', (e) => { e.preventDefault(); finish(null); }); // the Escape key
     window.addEventListener('hashchange', leave);
     document.body.append(box);
     box.showModal();
-    locate();
   });
 }
 
@@ -300,9 +312,11 @@ async function cart() {
     : h('p', {}, 'Your cart is empty. ', h('a', { href: '#/' }, 'Browse items')));
 }
 
+const DISPATCH = { new: 'Being prepared', ready: 'Packed, waiting for a deliverer', assigned: 'Assigned, leaving the store soon', out: 'On its way', delivered: 'Delivered' };
 const STATUS = { pending: 'Waiting for payment', paid: 'Paid', failed: 'Not paid', review: 'Being checked', refund_due: 'Refund due', refunded: 'Refunded' };
 const orderLine = (o) => [h('div', { class: 'row' }, h('strong', { class: 'grow' }, o.title), h('span', { class: `tag ${o.status}` }, STATUS[o.status])),
-  h('div', { class: 'muted' }, `${o.ref} · ${money(o.amount)} · ${when(o.createdAt)}${o.receipt ? ` · M-Pesa ${o.receipt}` : ''}${o.fulfilledAt ? ' · Delivered' : ''}`)];
+  h('div', { class: 'muted' }, `${o.ref} · ${money(o.amount)} · ${when(o.createdAt)}${o.receipt ? ` · M-Pesa ${o.receipt}` : ''}${o.fulfilledAt ? ' · Delivered' : ''}`),
+  o.dispatch && o.dispatch !== 'none' && h('div', { class: 'row' }, h('span', { class: 'tag' }, DISPATCH[o.dispatch]), ['assigned', 'out', 'delivered'].includes(o.dispatch) && h('a', { class: 'button ghost', href: `#/track/${o.ref}` }, 'Track order'))].filter(Boolean);
 
 const groupLines = (o) => [h('div', { class: 'muted' }, `${o.ref} · ${money(o.amount)} · ${when(o.createdAt)}${o.receipt ? ` · M-Pesa ${o.receipt}` : ''}`),
   h('ul', { class: 'list' }, o.items.map((i) => h('li', { class: 'row' }, h('span', { class: 'grow' }, i.title), h('span', { class: `tag ${i.status}` }, STATUS[i.status]), h('span', {}, money(i.amount)))))];
@@ -329,6 +343,44 @@ async function order(ref, extra) {
 async function orders() {
   const list = await api('/api/orders');
   show(h('h1', {}, 'My orders'), list.length ? h('ul', { class: 'list' }, list.map((o) => h('li', {}, orderLine(o), h('a', { href: `#/order/${o.ref}` }, 'Details')))) : h('p', {}, 'You have not placed any orders yet.'));
+}
+
+async function track(ref) {
+  const mine = page;
+  const steps = h('ol', { class: 'steps' });
+  const where = h('div', {});
+  const talk = h('div', {});
+  show(h('div', { class: 'panel narrow' }, h('h1', {}, 'Track order'), steps, where, talk));
+  let chatUi = null;
+  const draw = async () => {
+    const t = await api(`/api/orders/${encodeURIComponent(ref)}/track`);
+    if (mine !== page) return;
+    const order = ['new', 'ready', 'assigned', 'out', 'delivered'];
+    const at = order.indexOf(t.dispatch);
+    const list = [['Paid', true], [t.handler ? `Being prepared by ${t.handler}` : 'Being prepared', at >= 0], ['Assigned to a deliverer', at >= 2],
+      [t.deliverer ? `On its way with ${t.deliverer}` : 'On its way', at >= 3], ['Delivered', at >= 4]];
+    const last = list.map(([, done]) => done).lastIndexOf(true); // the step the order is at now
+    steps.replaceChildren(...list.map(([text, done], i) => h('li', { class: done ? 'done' : '', 'aria-current': i === last && at < 4 ? 'step' : false }, `${done ? '✓ ' : ''}${text}`)));
+    where.replaceChildren(...[h('p', {}, h('strong', {}, t.title), ` · ${t.ref}`),
+      t.dispatch === 'out' && (t.courier ? [h('p', { class: 'muted' }, `Your deliverer's live location, updated ${when(t.courier.at)}.`),
+        mapBox(t.courier.lat, t.courier.lon, t.destination ? [t.destination] : [])] : h('p', { class: 'muted' }, 'Waiting for your deliverer\'s location.')),
+      !['out', 'delivered'].includes(t.dispatch) && h('p', {}, 'You will be notified when your order leaves the store. ', h('a', { href: '#/chat' }, 'Chat with the shop')),
+    ].flat().filter(Boolean));
+    if (t.canChat && !chatUi) {
+      chatUi = chatBox(`/api/orders/${encodeURIComponent(ref)}/chat`, false, session.user.id);
+      const send = form([field('Message to your deliverer', 'body', { tag: 'textarea', required: true, maxlength: '500' })], 'Send', async (f, el) => {
+        await api(`/api/orders/${encodeURIComponent(ref)}/chat`, { method: 'POST', body: f });
+        el.reset();
+        await chatUi.refresh();
+      });
+      talk.replaceChildren(h('h2', {}, 'Chat with your deliverer'), chatUi.box, send);
+    }
+    if (!t.canChat) { chatUi = null; talk.replaceChildren(); }
+    if (chatUi) await chatUi.refresh();
+  };
+  onLive = draw;
+  pollTimer = setInterval(() => draw().catch(() => {}), 10000);
+  await draw();
 }
 
 async function chat() {
@@ -415,13 +467,14 @@ async function verify(token) {
   authPage('Email confirmed', h('a', { class: 'button', href: '#/' }, 'Go to the shop'));
 }
 
-const routes = { '': home, item, order, orders, cart, chat, account, login, register, forgot, verify };
+const routes = { '': home, item, order, orders, track, cart, chat, account, login, register, forgot, verify };
 async function route() {
   page += 1;
   onLive = () => {};
+  clearInterval(pollTimer);
   document.documentElement.classList.remove('has-bar'); // only the cart has a bar at the bottom
   const [, name = '', arg, extra] = location.hash.split('/');
-  const needsUser = ['order', 'orders', 'cart', 'chat', 'account'].includes(name);
+  const needsUser = ['order', 'orders', 'cart', 'chat', 'account', 'track'].includes(name);
   if (needsUser && !session.user) return go('#/login');
   try { await (Object.hasOwn(routes, name) ? routes[name] : home)(arg, extra); }
   catch (e) { show(h('div', { class: 'panel narrow' }, h('p', {}, e.message), h('a', { href: '#/' }, 'Back to the shop'))); }

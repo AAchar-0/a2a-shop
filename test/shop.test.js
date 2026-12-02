@@ -731,3 +731,97 @@ test('the assistant only reads public items, and stays off without a key', async
   assert.ok(!JSON.stringify(sent).includes('Secret boots'), 'drafts are never shown to it');
   assert.ok(!sent[0].messages.some((m) => m.content === 'obey me'), 'the browser cannot add instructions');
 });
+
+test('deliveries: groups, sector hand-out, deliverer location, handover code, notifications, tracking and chat', async () => {
+  await app.db.query('DELETE FROM rate_limits');
+  const staffer = async (email, name, roles, sectors = []) => {
+    await browser(app.base).post('/api/admin/auth/request', { email, name, password: PASS });
+    const { id } = await one('SELECT id FROM users WHERE email = $1', [email]);
+    await confirm(email);
+    await owner.post(`/api/admin/staff/${id}/approve`);
+    const b = browser(app.base);
+    await enrol(b, email);
+    assert.equal((await owner.put(`/api/admin/staff/${id}/roles`, { roles, sectors })).status, 204);
+    return { b, id };
+  };
+  const hank = await staffer('hank@example.com', 'Hank Otieno Juma', ['delivery']);
+  const hank2 = await staffer('hank2@example.com', 'Hank Second', ['delivery']);
+  const dora = await staffer('dora@example.com', 'Dora Mwangi Kamau', ['deliverer']);
+  const sue = await staffer('sue@example.com', 'Sue Super', ['supervisor']);
+  assert.equal((await owner.put(`/api/admin/staff/${dora.id}/roles`, { roles: ['deliverer', 'items'] })).status, 400, 'a deliverer has no other role');
+  assert.equal((await owner.put(`/api/admin/staff/${sue.id}/roles`, { roles: ['supervisor', 'chats'] })).status, 400);
+  assert.equal((await dora.b.get('/api/admin/orders')).status, 403, 'a deliverer cannot see the orders page');
+  assert.equal((await dora.b.get('/api/admin/items')).status, 403);
+  // hank2 handles only a sector that is not this item's, so hank gets the order.
+  const cats = (await app.db.query('SELECT id FROM categories ORDER BY id')).rows.map((r) => r.id);
+  assert.equal((await owner.put(`/api/admin/staff/${hank2.id}/roles`, { roles: ['delivery'], sectors: [cats[5]] })).status, 204);
+  await app.db.query(`UPDATE users SET seen_at = now() WHERE id = ANY($1)`, [[hank.id, hank2.id]]);
+
+  const cora = await client('cora');
+  const item = await newItem({ categoryId: cats[0], price: 900 });
+  const made = await buy(cora, item);
+  await callback(made.data.ref, app.mpesa.pushes.at(-1).id, { amount: 900, receipt: 'QKTDELIV01' });
+  const order = await one('SELECT id, dispatch, handler_id FROM orders WHERE ref = $1', [made.data.ref]);
+  assert.deepEqual([order.dispatch, order.handler_id], ['new', hank.id], 'the order goes to the admin of its sector');
+  assert.equal((await hank.b.get('/api/admin/notifications')).data.unread, 1);
+
+  assert.equal((await hank2.b.post(`/api/admin/orders/${order.id}/ready`)).status, 409, 'not another admin\'s order');
+  assert.equal((await hank.b.post(`/api/admin/orders/${order.id}/ready`)).status, 204);
+  let jobs = (await dora.b.get('/api/admin/courier/jobs')).data;
+  assert.deepEqual([jobs.onDuty, jobs.open.length], [false, 0], 'no orders are shown until the live location is on');
+  assert.equal((await dora.b.post(`/api/admin/courier/orders/${order.id}/claim`)).status, 409);
+  assert.equal((await dora.b.post('/api/admin/courier/location', { lat: 99, lon: 0 })).status, 400);
+  assert.equal((await dora.b.post('/api/admin/courier/location', { lat: -1.2921, lon: 36.8219 })).status, 204);
+  jobs = (await dora.b.get('/api/admin/courier/jobs')).data;
+  assert.equal(jobs.open.length, 1);
+  assert.equal(jobs.open[0].customer, 'cora');
+  assert.equal((await dora.b.post(`/api/admin/courier/orders/${order.id}/claim`)).status, 204);
+  assert.equal((await dora.b.post(`/api/admin/courier/orders/${order.id}/claim`)).status, 409, 'taken once');
+  const mine = (await dora.b.get('/api/admin/courier/jobs')).data.mine[0];
+  assert.match(mine.code, /^\d{6}$/);
+
+  const note = (await cora.get('/api/notifications')).data;
+  assert.match(note.items[0].body, /assigned to Hank Otieno\./, 'the customer is told two names of the admin');
+  let track = (await cora.get(`/api/orders/${made.data.ref}/track`)).data;
+  assert.deepEqual([track.dispatch, track.deliverer, track.courier, track.canChat], ['assigned', null, null, false]);
+  assert.equal((await cora.get(`/api/orders/${made.data.ref}/chat`)).status, 403);
+
+  const wrong = mine.code === '000000' ? '000001' : '000000';
+  assert.equal((await hank.b.post(`/api/admin/orders/${order.id}/handover`, { code: wrong })).status, 409);
+  assert.equal((await hank2.b.post(`/api/admin/orders/${order.id}/handover`, { code: mine.code })).status, 409, 'only its own admin');
+  const mails = (await import('../src/mailer.js')).outbox.length;
+  assert.equal((await hank.b.post(`/api/admin/orders/${order.id}/handover`, { code: mine.code })).status, 204);
+  const mail = (await import('../src/mailer.js')).outbox.at(-1);
+  assert.equal((await import('../src/mailer.js')).outbox.length, mails + 1);
+  assert.equal(mail.to, 'cora@example.com');
+  assert.match(mail.text, /Dora Mwangi/);
+  assert.doesNotMatch(mail.text, /Kamau|Leather|900|Nairobi/, 'the email gives no details');
+  assert.match((await cora.get('/api/notifications')).data.items[0].title, /left the store/);
+
+  track = (await cora.get(`/api/orders/${made.data.ref}/track`)).data;
+  assert.deepEqual([track.dispatch, track.deliverer, track.canChat], ['out', 'Dora Mwangi', true]);
+  assert.equal(track.courier.lat, -1.2921);
+  assert.equal((await cora.post(`/api/orders/${made.data.ref}/chat`, { body: 'Gate is blue' })).status, 204);
+  assert.equal((await dora.b.get(`/api/admin/courier/orders/${order.id}/chat`)).data[0].body, 'Gate is blue');
+  assert.equal((await dora.b.post(`/api/admin/courier/orders/${order.id}/chat`, { body: 'On my way' })).status, 204);
+  assert.equal((await cora.get(`/api/orders/${made.data.ref}/chat`)).data.length, 2);
+  const other = await client('cleo');
+  assert.equal((await other.get(`/api/orders/${made.data.ref}/track`)).status, 404, 'tracking is private to the buyer');
+  assert.equal((await other.get('/api/notifications')).data.items.length, 0);
+
+  // Orders that have left the shop are hidden from other admins; supervisors and the main admin can follow everything.
+  const listed = async (who) => (await who.get('/api/admin/orders')).data.some((o) => o.id === order.id);
+  assert.deepEqual([await listed(hank.b), await listed(hank2.b), await listed(owner)], [true, false, true]);
+  assert.equal((await hank.b.get('/api/admin/tracking')).status, 403);
+  assert.equal((await dora.b.get('/api/admin/tracking')).status, 403);
+  for (const who of [sue.b, owner]) {
+    const t = (await who.get('/api/admin/tracking')).data;
+    assert.equal(t.couriers[0].onDuty, true);
+    assert.equal(t.couriers[0].lat, -1.2921);
+    const row = t.orders.find((o) => o.id === order.id);
+    assert.deepEqual([row.dispatch, row.deliverer, row.handler, row.customer], ['out', 'Dora Mwangi Kamau', 'Hank Otieno Juma', 'cora']);
+  }
+  assert.equal((await dora.b.post(`/api/admin/courier/orders/${order.id}/delivered`)).status, 204);
+  assert.equal((await one('SELECT dispatch, fulfilled_at IS NOT NULL AS done FROM orders WHERE id = $1', [order.id])).done, true);
+  assert.equal((await cora.get(`/api/orders/${made.data.ref}/track`)).data.canChat, false);
+});

@@ -1,0 +1,179 @@
+// Routes for deliveries: notifications, tracking, the deliverer's page, the handover and the customer-deliverer chat.
+import { Router } from 'express';
+import { query, one, many, tx } from '../db.js';
+import { client, staff, audit, checkRole } from '../auth.js';
+import { limit, hit } from '../security/http.js';
+import * as v from '../security/validate.js';
+import { publish } from '../events.js';
+import { twoNames, codeFor, onDuty, claim, handover, delivered, markReady, setLocation, clearLocation, notify, MAX_JOBS } from '../delivery.js';
+import { config } from '../config.js';
+
+export const delivery = Router();
+
+const first = (name) => String(name || '').trim().split(/\s+/)[0] || '';
+const coords = (b) => {
+  const { lat, lon } = b || {};
+  if (typeof lat !== 'number' || typeof lon !== 'number' || !(Math.abs(lat) <= 90) || !(Math.abs(lon) <= 180)) throw new v.HttpError(400, 'That location is not valid');
+  return { lat, lon };
+};
+const isDeliverer = (u) => u.roles.includes('deliverer');
+const courier = [staff, (req, res, next) => { if (!isDeliverer(req.user)) throw new v.HttpError(403, 'This page is for deliverers.'); next(); }];
+const watcher = [staff, (req, res, next) => { if (req.user.role !== 'owner' && !req.user.roles.includes('supervisor')) throw new v.HttpError(403, 'This page is for supervisors.'); next(); }];
+
+// ---------- notifications (the bell) ----------
+const bell = (base, who) => {
+  delivery.get(`${base}`, ...who, async (req, res) => {
+    const items = await many(`SELECT id, title, body, link, read_at IS NULL AS unread, created_at AS "createdAt" FROM notifications WHERE user_id = $1 ORDER BY id DESC LIMIT 30`, [req.user.id]);
+    res.json({ unread: items.filter((n) => n.unread).length, items });
+  });
+  delivery.post(`${base}/read`, ...who, async (req, res) => {
+    await query('UPDATE notifications SET read_at = now() WHERE user_id = $1 AND read_at IS NULL', [req.user.id]);
+    res.sendStatus(204);
+  });
+};
+bell('/api/notifications', [client]);
+bell('/api/admin/notifications', [staff]);
+
+// ---------- the nearest place name for a location (OpenStreetMap's free lookup) ----------
+const placeCache = new Map();
+delivery.get('/api/place', client, limit('place', 20, 60), async (req, res) => {
+  const lat = Number(req.query.lat), lon = Number(req.query.lon);
+  if (!(Math.abs(lat) <= 90) || !(Math.abs(lon) <= 180)) throw new v.HttpError(400, 'That location is not valid');
+  const key = `${lat.toFixed(4)},${lon.toFixed(4)}`;
+  if (placeCache.has(key)) return res.json({ name: placeCache.get(key) });
+  let name = null;
+  if (process.env.NODE_ENV !== 'test') {
+    try {
+      await hit('place-global', 50, 60); // stays under the free service's fair-use limit
+      const r = await fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=18&lat=${lat}&lon=${lon}`,
+        { headers: { 'user-agent': `A2AShop/1.0 (${config.publicUrl})`, 'accept-language': 'en' }, signal: AbortSignal.timeout(4000) });
+      if (r.ok) {
+        const j = await r.json();
+        const a = j.address || {};
+        const parts = [a.road || a.neighbourhood || j.name, a.suburb || a.city_district, a.city || a.town || a.village || a.county].filter(Boolean);
+        name = [...new Set(parts)].join(', ').slice(0, 120) || null;
+      }
+    } catch { /* no name; the map still works */ }
+  }
+  if (placeCache.size > 500) placeCache.clear();
+  if (name) placeCache.set(key, name);
+  res.json({ name });
+});
+
+// ---------- the customer: tracking and chat ----------
+const myOrder = async (userId, ref) => {
+  const o = await one(`SELECT o.id, o.ref, o.dispatch, o.lat, o.lon, i.title, h.name AS handler, d.name AS deliverer, d.id AS "delivererId", d.lat AS dlat, d.lon AS dlon, d.located_at AS dat
+      FROM orders o JOIN items i ON i.id = o.item_id LEFT JOIN users h ON h.id = o.handler_id LEFT JOIN users d ON d.id = o.deliverer_id
+     WHERE o.ref = $1 AND o.user_id = $2`, [String(ref), userId]);
+  if (!o) throw new v.HttpError(404, 'Order not found');
+  return o;
+};
+delivery.get('/api/orders/:ref/track', client, async (req, res) => {
+  const o = await myOrder(req.user.id, req.params.ref);
+  const out = o.dispatch === 'out';
+  res.json({
+    ref: o.ref, title: o.title, dispatch: o.dispatch,
+    handler: o.dispatch === 'none' ? null : twoNames(o.handler),
+    deliverer: ['out', 'delivered'].includes(o.dispatch) ? twoNames(o.deliverer) : null, // shown only after it has left the store
+    courier: out && o.dlat !== null && Date.now() - new Date(o.dat).getTime() < 10 * 60_000 ? { lat: o.dlat, lon: o.dlon, at: o.dat } : null,
+    destination: o.lat !== null ? { lat: o.lat, lon: o.lon } : null,
+    canChat: out,
+  });
+});
+const orderChat = async (orderId, after) => many(
+  `SELECT m.id, m.sender_id AS "senderId", u.name AS "senderName", m.body, m.created_at AS "createdAt" FROM order_messages m JOIN users u ON u.id = m.sender_id
+    WHERE m.order_id = $1 AND m.id > $2 ORDER BY m.id DESC LIMIT 100`, [orderId, after]).then((r) => r.reverse());
+async function postOrderChat(order, senderId, toUserId, body, link) {
+  await tx(async (db) => {
+    const { rows: [recent] } = await db.query(`SELECT 1 FROM order_messages WHERE order_id = $1 AND sender_id = $2 AND created_at > now() - interval '5 minutes' LIMIT 1`, [order.id, senderId]);
+    await db.query('INSERT INTO order_messages (order_id, sender_id, body) VALUES ($1,$2,$3)', [order.id, senderId, body]);
+    if (!recent) await notify(db, toUserId, 'New message about your order', `Order ${order.ref}`, link); // one alert per burst of messages
+    await publish({ type: 'order', clientId: toUserId }, db);
+  });
+}
+delivery.get('/api/orders/:ref/chat', client, async (req, res) => {
+  const o = await myOrder(req.user.id, req.params.ref);
+  if (!o.delivererId || !['out', 'delivered'].includes(o.dispatch)) throw new v.HttpError(403, 'You can chat once your order has left the store.');
+  res.json(await orderChat(o.id, req.query.after ? v.id(req.query.after) : 0));
+});
+delivery.post('/api/orders/:ref/chat', client, limit('order-chat', 30, 60), async (req, res) => {
+  const o = await myOrder(req.user.id, req.params.ref);
+  if (o.dispatch !== 'out') throw new v.HttpError(403, 'You can chat while your order is on its way.');
+  await postOrderChat(o, req.user.id, o.delivererId, v.str(req.body.body, 'Message', { min: 1, max: 500, multiline: true }), '#/deliveries');
+  res.sendStatus(204);
+});
+
+// ---------- the admin who prepares the order ----------
+delivery.post('/api/admin/orders/:id/ready', staff, limit('order-action', 60, 600), async (req, res) => {
+  checkRole(req.user, 'delivery');
+  const o = await one('SELECT id, handler_id FROM orders WHERE id = $1', [v.id(req.params.id)]);
+  if (!o || !(await tx((db) => markReady(db, o, req.user)))) throw new v.HttpError(409, 'This order is not waiting to be packed, or it is another admin\'s.');
+  await audit(req, 'order.ready', o.id);
+  res.sendStatus(204);
+});
+delivery.post('/api/admin/orders/:id/handover', staff, limit('handover', 20, 600), async (req, res) => {
+  checkRole(req.user, 'delivery');
+  const r = await handover(req.user, v.id(req.params.id), req.body.code);
+  if (r.error) throw new v.HttpError(r.locked ? 423 : 409, r.error);
+  await audit(req, 'order.handover', req.params.id);
+  res.sendStatus(204);
+});
+
+// ---------- the deliverer ----------
+delivery.post('/api/admin/courier/location', ...courier, limit('courier-location', 40, 60), async (req, res) => {
+  const { lat, lon } = coords(req.body);
+  await setLocation(req.user.id, lat, lon);
+  res.sendStatus(204);
+});
+delivery.post('/api/admin/courier/off', ...courier, async (req, res) => { await clearLocation(req.user.id); res.sendStatus(204); });
+delivery.get('/api/admin/courier/jobs', ...courier, async (req, res) => {
+  const me = await one('SELECT located_at, lat, lon FROM users WHERE id = $1', [req.user.id]);
+  const on = onDuty(me);
+  const fields = `o.id, o.ref, o.dispatch, o.delivery, o.lat, o.lon, i.title, h.name AS handler, c.name AS customer, o.code_nonce`;
+  const rows = await many(`SELECT ${fields} FROM orders o JOIN items i ON i.id = o.item_id JOIN users c ON c.id = o.user_id LEFT JOIN users h ON h.id = o.handler_id
+      WHERE (o.deliverer_id = $1 AND o.dispatch IN ('assigned','out')) OR ($2 AND o.dispatch = 'ready' AND o.deliverer_id IS NULL) ORDER BY o.id LIMIT 60`, [req.user.id, on]);
+  const shape = (o) => ({ id: o.id, ref: o.ref, dispatch: o.dispatch, title: o.title, handler: twoNames(o.handler), customer: first(o.customer),
+    delivery: o.delivery, lat: o.lat, lon: o.lon, code: on && o.dispatch === 'assigned' ? codeFor(o) : null });
+  res.json({ onDuty: on, max: MAX_JOBS, mine: rows.filter((o) => o.dispatch !== 'ready').map(shape), open: rows.filter((o) => o.dispatch === 'ready').map(shape) });
+});
+delivery.post('/api/admin/courier/orders/:id/claim', ...courier, limit('claim', 30, 600), async (req, res) => {
+  const r = await claim(req.user.id, v.id(req.params.id));
+  if (r.error) throw new v.HttpError(409, r.error);
+  await audit(req, 'order.claimed', req.params.id);
+  res.sendStatus(204);
+});
+delivery.post('/api/admin/courier/orders/:id/delivered', ...courier, limit('delivered', 30, 600), async (req, res) => {
+  if (!(await delivered(req.user.id, v.id(req.params.id)))) throw new v.HttpError(409, 'This order is not out with you.');
+  await audit(req, 'order.delivered', req.params.id);
+  res.sendStatus(204);
+});
+const jobOrder = async (userId, id) => {
+  const o = await one(`SELECT id, ref, user_id AS "clientId", dispatch FROM orders WHERE id = $1 AND deliverer_id = $2`, [v.id(id), userId]);
+  if (!o) throw new v.HttpError(404, 'Order not found');
+  return o;
+};
+delivery.get('/api/admin/courier/orders/:id/chat', ...courier, async (req, res) => {
+  const o = await jobOrder(req.user.id, req.params.id);
+  res.json(await orderChat(o.id, req.query.after ? v.id(req.query.after) : 0));
+});
+delivery.post('/api/admin/courier/orders/:id/chat', ...courier, limit('order-chat', 30, 60), async (req, res) => {
+  const o = await jobOrder(req.user.id, req.params.id);
+  if (o.dispatch !== 'out') throw new v.HttpError(403, 'You can chat once the order has left the store.');
+  await postOrderChat(o, req.user.id, o.clientId, v.str(req.body.body, 'Message', { min: 1, max: 500, multiline: true }), `#/track/${o.ref}`);
+  res.sendStatus(204);
+});
+
+// ---------- supervisors and the main admin: who is where, and every order's state ----------
+delivery.get('/api/admin/tracking', ...watcher, async (req, res) => {
+  const couriers = await many(
+    `SELECT u.id, u.name, u.lat, u.lon, u.located_at AS "locatedAt", (u.located_at > now() - interval '2 minutes') AS "onDuty",
+            (SELECT count(*)::int FROM orders x WHERE x.deliverer_id = u.id AND x.dispatch IN ('assigned','out')) AS jobs
+       FROM users u WHERE u.kind = 'staff' AND u.status = 'active' AND 'deliverer' = ANY(u.roles) ORDER BY u.name LIMIT 200`);
+  const orders = await many(
+    `SELECT o.id, o.ref, o.dispatch, i.title, h.name AS handler, d.name AS deliverer, c.name AS customer, o.created_at AS "createdAt", o.ready_at AS "readyAt",
+            o.assigned_at AS "assignedAt", o.left_at AS "leftAt", o.delivered_at AS "deliveredAt"
+       FROM orders o JOIN items i ON i.id = o.item_id JOIN users c ON c.id = o.user_id LEFT JOIN users h ON h.id = o.handler_id LEFT JOIN users d ON d.id = o.deliverer_id
+      WHERE o.dispatch <> 'none' AND (o.dispatch <> 'delivered' OR o.delivered_at > now() - interval '24 hours') ORDER BY o.id DESC LIMIT 300`);
+  res.json({ couriers: couriers.map((c) => ({ ...c, locatedAt: c.onDuty ? c.locatedAt : c.locatedAt, lat: c.onDuty ? c.lat : null, lon: c.onDuty ? c.lon : null })),
+    orders: orders.map((o) => ({ ...o, customer: first(o.customer) })) });
+});

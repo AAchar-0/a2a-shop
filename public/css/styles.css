@@ -35,6 +35,7 @@ nav a[aria-current="page"]{background:var(--accent-soft)}
   :root{--tabs:3.9rem}
   .menu-btn{order:3;display:grid;place-items:center;flex:none;width:2.5rem;height:2.5rem;padding:0;border:0;border-radius:8px;background:transparent;color:var(--ink)}
   .menu-btn:hover{filter:none;background:var(--accent-soft)}
+  .bell{border:0;width:2.5rem;height:2.5rem;border-radius:8px}
   .menu-btn svg{display:block;width:1.5rem;height:1.5rem}
   .menu{position:absolute;top:100%;right:.5rem;margin-top:.35rem;z-index:6;width:min(17rem,calc(100vw - 1rem));max-height:calc(100vh - 5rem);overflow-y:auto;padding:.5rem;background:var(--bg);border:1px solid var(--line);border-radius:14px}
   .menu[hidden]{display:none}
@@ -188,6 +189,24 @@ html.scroll-dragging .scroll-thumb{cursor:grabbing}
 @media(max-width:1260px){html.custom-scroll main{padding-right:calc(1rem + 44px)}}
 
 /* "Confirm delivery details" pop-up. */
+.loc-box{border:1px solid var(--line);border-radius:14px;background:var(--surface);padding:.5rem;margin:.4rem 0;overflow:hidden}
+.loc-box iframe{display:block;width:100%;height:200px;border:0;border-radius:10px}
+.loc-box.row{gap:.5rem}
+.confirm .loc-box iframe{height:140px}
+.code-digits{display:flex;gap:.4rem;margin:.4rem 0}
+.code-digits .square{width:2.4rem;height:2.9rem;display:grid;place-items:center;border:2px solid var(--line);border-radius:10px;font-size:1.5rem;font-weight:800;background:var(--bg)}
+.bell{position:relative;order:3}
+.bell[hidden]{display:none}
+.bell-dot{position:absolute;top:.35rem;right:.35rem;width:.65rem;height:.65rem;border-radius:50%;background:#d93025;border:2px solid var(--bg)}
+.bell-panel{position:absolute;top:100%;right:.5rem;margin-top:.35rem;z-index:7;width:min(22rem,calc(100vw - 1rem));max-height:min(26rem,calc(100vh - 6rem));overflow-y:auto;padding:.7rem;background:var(--bg);border:1px solid var(--line);border-radius:14px}
+.bell-panel[hidden]{display:none}
+.bell-panel .list{margin-top:.5rem}
+.bell-panel .unread{border-color:var(--accent);background:var(--accent-soft)}
+.steps{list-style:none;margin:.6rem 0;padding:0;display:grid;gap:.4rem}
+.steps li{border:1px solid var(--line);border-radius:12px;padding:.45rem .8rem;color:var(--muted)}
+.steps li.done{color:var(--ink)}
+.steps li[aria-current="step"]{border-color:var(--accent);background:var(--accent-soft);color:var(--ink);font-weight:700}
+.place{font-weight:600}
 .confirm{width:min(26rem,calc(100% - 2rem));max-height:90vh;border:1px solid var(--line);border-radius:18px;padding:1.2rem;background:var(--bg);color:var(--ink)}
 .confirm::backdrop{background:rgba(0,0,0,.5)}
 .confirm h2{margin-top:0}

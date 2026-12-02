@@ -1,12 +1,19 @@
 // The admin side. The server checks every action; hiding a button here is only for convenience.
-import { h, api, session, money, when, form, field, act, avatar, footer, chatBox, codeField, foreign, SIGNS, ratesCredit, locationLinks, icon, tabbar, tabName } from './lib.js';
+import { h, api, session, money, when, form, field, act, avatar, footer, chatBox, codeField, foreign, SIGNS, ratesCredit, locationLinks, icon, tabbar, tabName, mapBox, codeDigits } from './lib.js';
+import { createBell } from './bell.js';
 
 const view = document.getElementById('view');
 const ROLES = [['items', 'Items'], ['chats', 'Chats'], ['delivery', 'Delivery'], ['payments', 'Payments']];
+// Groups of their own: someone in one of these has no other role.
+const GROUPS = [['supervisor', 'Supervisor / orders'], ['deliverer', 'Deliverer']];
+const DISPATCH = { new: 'Being prepared', ready: 'Packed, waiting for a deliverer', assigned: 'Deliverer assigned, waiting for the code', out: 'Left the store', delivered: 'Delivered' };
 // What this person may work on. No roles ticked means all of them. The server checks the same thing.
 const can = (...roles) => session.user.role === 'owner' || !session.user.roles.length || roles.some((r) => session.user.roles.includes(r));
 const isOwner = () => session.user.role === 'owner';
 const nav = document.getElementById('nav');
+const bell = createBell('/api/admin/notifications');
+const isCourier = () => session.user.roles.includes('deliverer');
+const isSupervisor = () => session.user.roles.includes('supervisor');
 // Home and Profile sit in the bar at the bottom of phone screens.
 const drawWho = () => tabbar(session.user ? [
   { label: 'Home', icon: icon('home'), href: '#/', match: (p) => p === '' || p === '/' },
@@ -223,6 +230,7 @@ async function categories() {
 }
 
 async function orders() {
+  const draw = async () => {
   const open = await api('/api/admin/orders?open=1');
   const recent = (await api('/api/admin/orders')).filter((r) => !open.some((x) => x.id === r.id));
   const run = (o, action, label, question) => act(label, async () => {
@@ -234,14 +242,123 @@ async function orders() {
   const list = (rows) => h('ul', { class: 'list' }, rows.map((o) => h('li', {},
     h('div', { class: 'row' }, h('strong', { class: 'grow' }, `${o.title} · ${money(o.amount)}`), h('span', { class: `tag ${o.status}` }, o.status.replace('_', ' '))),
     h('div', { class: 'muted' }, `${o.ref}${session.user.viewOnly ? ' · Customer details hidden' : ` · ${o.customer} · ${o.phone}`} · ${when(o.createdAt)}${o.receipt ? ` · M-Pesa ${o.receipt}` : ''}${o.fulfilledAt ? ' · Delivered' : ''}`),
-    h('div', { class: 'pre' }, o.mode === 'online' ? 'Online item: send it in chat.' : o.delivery), o.lat !== null && o.lat !== undefined && locationLinks(o.lat, o.lon), o.note && h('div', {}, o.note),
+    h('div', { class: 'pre' }, o.mode === 'online' ? 'Online item: send it in chat.' : o.delivery),
+    o.dispatch && o.dispatch !== 'none' && h('div', {}, h('span', { class: 'tag' }, DISPATCH[o.dispatch]), h('span', { class: 'muted' }, `${o.handler ? ` · prepared by ${o.handler}` : ' · waiting for an admin to be online'}${o.deliverer ? ` · deliverer ${o.deliverer}` : ''}`)),
+    can('delivery') && o.dispatch === 'new' && (o.handlerId === session.user.id || isOwner()) && h('div', {}, run(o, 'ready', 'Packed: call a deliverer')),
+    can('delivery') && o.dispatch === 'assigned' && (o.handlerId === session.user.id || isOwner()) && form(codeField('Code the deliverer gives you', 6), 'Hand over', async (f) => {
+      await api(`/api/admin/orders/${o.id}/handover`, { method: 'POST', body: { code: f.code } });
+      go('#/orders');
+    }),
+    o.lat !== null && o.lat !== undefined && locationLinks(o.lat, o.lon), o.note && h('div', {}, o.note),
     h('div', { class: 'row' }, o.clientId && can('chats') && h('a', { class: 'button ghost', href: `#/chat/${o.clientId}` }, 'Chat'),
-      can('delivery') && o.status === 'paid' && !o.fulfilledAt && run(o, 'fulfil', 'Mark delivered'),
+      can('delivery') && o.status === 'paid' && !o.fulfilledAt && (!o.dispatch || o.dispatch === 'none') && run(o, 'fulfil', 'Mark delivered'),
       can('payments') && ['pending', 'review', 'failed'].includes(o.status) && run(o, 'recheck', 'Check with M-Pesa'),
       can('payments') && o.status === 'review' && run(o, 'release', 'Close and free the item', 'Only do this if your M-Pesa statement shows NO money for this order. Continue?'),
       can('payments') && o.status === 'review' && run(o, 'owe-refund', 'Money received: refund it', 'Use this if your statement shows the money arrived. Continue?'),
       can('payments') && o.status === 'refund_due' && run(o, 'refunded', 'I have refunded it', 'Confirm you sent the money back?')))));
   show(h('h1', {}, 'Orders'), h('p', { class: 'muted' }, 'Only M-Pesa can mark an order paid.'), h('h2', {}, `Needs action (${open.length})`), list(open), h('h2', {}, 'Other recent orders'), list(recent));
+  };
+  // New orders and handovers show up on their own, unless the admin is typing (a code, say).
+  onLive = () => { if (!['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName)) draw().catch(() => {}); };
+  await draw();
+}
+
+// ---- Deliverers: live location, orders to take, the handover code, chat with the customer ----
+const duty = { watch: null, timer: null, last: null, error: '' };
+const sendPosition = () => { if (duty.last) api('/api/admin/courier/location', { method: 'POST', body: duty.last }).catch(() => {}); };
+function dutyOn() {
+  return new Promise((resolve) => {
+    if (!navigator.geolocation) { duty.error = 'This device cannot share its location.'; return resolve(false); }
+    let first = true;
+    duty.watch = navigator.geolocation.watchPosition(({ coords }) => {
+      duty.last = { lat: Number(coords.latitude.toFixed(6)), lon: Number(coords.longitude.toFixed(6)) };
+      duty.error = '';
+      sendPosition();
+      if (first) { first = false; duty.timer = setInterval(sendPosition, 30000); resolve(true); }
+    }, () => { duty.error = 'Allow location for this site in your browser, then try again.'; if (first) { first = false; dutyOff(false); resolve(false); } },
+    { enableHighAccuracy: true, maximumAge: 10000, timeout: 20000 });
+  });
+}
+async function dutyOff(tell = true) {
+  if (duty.watch !== null) navigator.geolocation.clearWatch(duty.watch);
+  clearInterval(duty.timer);
+  duty.watch = duty.timer = duty.last = null;
+  if (tell) await api('/api/admin/courier/off', { method: 'POST' }).catch(() => {});
+}
+
+async function deliveries() {
+  const box = h('div', {});
+  const chats = new Map(); // order id -> refresh function, so live updates never wipe a message being typed
+  let seen = '';
+  const jobCard = (o, mine) => {
+    const details = h('div', {}, h('p', { class: 'muted' }, `Customer: ${o.customer} · from ${o.handler}`), h('p', { class: 'pre' }, o.delivery || 'No written details'),
+      o.lat !== null && o.lat !== undefined && locationLinks(o.lat, o.lon));
+    if (o.lat !== null && o.lat !== undefined) {
+      const maps = h('details', { ontoggle: (e) => { if (e.target.open && !maps.dataset.done) { maps.dataset.done = '1'; maps.append(mapBox(o.lat, o.lon)); } } }, h('summary', {}, 'Show the customer\'s location on a map'));
+      details.append(maps);
+    }
+    const parts = [h('strong', {}, o.title), h('span', { class: 'muted' }, ` · ${o.ref}`)];
+    if (!mine) return h('li', {}, ...parts, h('details', {}, h('summary', {}, `Ready with ${o.handler}: details`), details),
+      act('Take this order', async () => { await api(`/api/admin/courier/orders/${o.id}/claim`, { method: 'POST' }); await draw(true); }, ''));
+    const extra = [];
+    if (o.dispatch === 'assigned') extra.push(h('p', {}, `Give this code to ${o.handler}. They type it in to hand you the order:`), codeDigits(o.code || '------'));
+    if (o.dispatch === 'out') {
+      const ui = chatBox(`/api/admin/courier/orders/${o.id}/chat`, false, session.user.id);
+      chats.set(o.id, ui.refresh);
+      extra.push(h('details', { ontoggle: (e) => { if (e.target.open) ui.refresh(); } }, h('summary', {}, 'Chat with the customer'), ui.box,
+        form([field('Message', 'body', { tag: 'textarea', required: true, maxlength: '500' })], 'Send', async (f, el) => {
+          await api(`/api/admin/courier/orders/${o.id}/chat`, { method: 'POST', body: f }); el.reset(); await ui.refresh();
+        })),
+      act('Mark delivered', async () => { if (confirm('Has the customer received it?')) { await api(`/api/admin/courier/orders/${o.id}/delivered`, { method: 'POST' }); await draw(true); } }, ''));
+    }
+    return h('li', {}, ...parts, h('div', {}, h('span', { class: 'tag' }, DISPATCH[o.dispatch])), details, ...extra);
+  };
+  async function draw(force) {
+    const j = await api('/api/admin/courier/jobs');
+    const sig = JSON.stringify([j, duty.watch !== null, duty.error]);
+    if (!force && sig === seen) { for (const r of chats.values()) r().catch(() => {}); return; }
+    if (!force && box.contains(document.activeElement) && ['TEXTAREA', 'INPUT'].includes(document.activeElement.tagName)) return; // never wipe a message being typed
+    seen = sig;
+    chats.clear();
+    const live = duty.watch !== null;
+    box.replaceChildren(
+      h('div', { class: 'panel' }, h('h2', {}, live ? 'Your live location is on' : 'Your live location is off'),
+        h('p', { class: 'muted' }, live ? 'The shop can see where you are while this page stays open.' : 'Turn it on to see ready orders and to get the handover code. The shop and your supervisors can see it while it is on.'),
+        duty.error && h('p', { class: 'error' }, duty.error),
+        live ? act('Turn off', async () => { await dutyOff(); await draw(true); }) : act('Turn on live location', async () => { await dutyOn(); await draw(true); }, '')),
+      h('h2', {}, `My orders (${j.mine.length} of ${j.max})`),
+      j.mine.length ? h('ul', { class: 'list' }, j.mine.map((o) => jobCard(o, true))) : h('p', { class: 'muted' }, 'Nothing assigned to you.'),
+      h('h2', {}, 'Ready to take'),
+      !j.onDuty ? h('p', { class: 'muted' }, 'Turn on your live location to see them.') : j.open.length ? h('ul', { class: 'list' }, j.open.map((o) => jobCard(o, false))) : h('p', { class: 'muted' }, 'No orders are waiting.'));
+  }
+  show(h('h1', {}, 'Deliveries'), box);
+  onLive = () => draw().catch(() => {});
+  timer = setInterval(() => draw().catch(() => {}), 20000);
+  await draw(true);
+}
+
+// ---- Supervisors and the main admin: where deliverers are and what state every order is in ----
+async function tracking() {
+  const draw = async () => {
+    const t = await api('/api/admin/tracking');
+    const court = h('ul', { class: 'list' }, t.couriers.length ? t.couriers.map((c) => h('li', {},
+      h('div', { class: 'row' }, h('strong', { class: 'grow' }, c.name), h('span', { class: 'tag' }, c.onDuty ? 'Location on' : 'Offline'), h('span', { class: 'muted' }, `${c.jobs} carrying`)),
+      c.onDuty && c.lat !== null ? [h('div', { class: 'muted' }, `Updated ${when(c.locatedAt)}`), locationLinks(c.lat, c.lon),
+        h('details', { ontoggle: (e) => { if (e.target.open && !e.target.dataset.done) { e.target.dataset.done = '1'; e.target.append(mapBox(c.lat, c.lon)); } } }, h('summary', {}, 'Show on a map'))]
+        : h('div', { class: 'muted' }, c.locatedAt ? `Last seen ${when(c.locatedAt)}` : 'Has not been on duty yet')))
+      : h('li', { class: 'muted' }, 'No deliverers yet. Add them in Admins.'));
+    const states = ['new', 'ready', 'assigned', 'out', 'delivered'];
+    const rows = h('ul', { class: 'list' }, t.orders.length ? t.orders.map((o) => h('li', {},
+      h('div', { class: 'row' }, h('strong', { class: 'grow' }, `${o.title}`), h('span', { class: 'tag' }, DISPATCH[o.dispatch])),
+      h('div', { class: 'muted' }, `${o.ref} · customer ${o.customer} · ${when(o.createdAt)}`),
+      h('div', { class: 'muted' }, `Prepared by ${o.handler || 'nobody yet'} · deliverer ${o.deliverer || 'not yet'}${o.leftAt ? ` · left ${when(o.leftAt)}` : ''}${o.deliveredAt ? ` · delivered ${when(o.deliveredAt)}` : ''}`)))
+      : h('li', { class: 'muted' }, 'No deliveries right now.'));
+    const counts = h('p', { class: 'muted' }, states.map((s) => `${DISPATCH[s]}: ${t.orders.filter((o) => o.dispatch === s).length}`).join(' · '));
+    show(h('h1', {}, 'Tracking'), h('h2', {}, 'Deliverers'), court, h('h2', {}, 'Orders'), counts, rows);
+  };
+  onLive = () => draw().catch(() => {});
+  timer = setInterval(() => draw().catch(() => {}), 15000);
+  await draw();
 }
 
 async function chats() {
@@ -303,14 +420,34 @@ async function profile() {
 async function team() {
   const rows = await api('/api/admin/staff');
   // Tick what an admin works on, then save. Nothing ticked means everything.
+  const cats = await api('/api/categories');
   const roles = (s) => {
-    const boxes = ROLES.map(([value, text]) => h('label', {}, h('input', { type: 'checkbox', value, checked: s.roles.includes(value) }), text));
+    const mk = ([value, text]) => h('label', {}, h('input', { type: 'checkbox', value, checked: s.roles.includes(value) }), text);
+    const boxes = ROLES.map(mk);
+    const groups = GROUPS.map(mk);
+    const sectors = cats.map((c) => h('label', {}, h('input', { type: 'checkbox', value: String(c.id), checked: (s.sectors || []).includes(c.id) }), c.name));
+    const inputs = (list) => list.map((b) => b.querySelector('input'));
     const said = h('span', { class: 'muted', 'aria-live': 'polite' }, s.roles.length ? '' : 'All roles');
-    return h('div', { class: 'roles', role: 'group', 'aria-label': `Roles for ${s.name}` }, boxes, act('Save roles', async () => {
-      const chosen = boxes.map((b) => b.querySelector('input')).filter((i) => i.checked).map((i) => i.value);
-      await api(`/api/admin/staff/${s.id}/roles`, { method: 'PUT', body: { roles: chosen } });
-      said.textContent = chosen.length ? 'Saved' : 'Saved: all roles';
-    }), said);
+    const sectorRow = h('div', { class: 'roles', role: 'group', 'aria-label': `Sectors for ${s.name}` }, h('span', { class: 'muted' }, 'Sectors (item categories) this admin prepares orders for; none ticked = all:'), sectors);
+    // A group excludes every other role, and a role excludes the groups.
+    const sync = (e) => {
+      const t = e?.target;
+      if (t?.checked && GROUPS.some(([v]) => v === t.value)) { for (const i of [...inputs(boxes), ...inputs(groups)]) { if (i !== t) i.checked = false; } }
+      else if (t?.checked) { for (const i of inputs(groups)) i.checked = false; }
+      const all = [...inputs(boxes), ...inputs(groups)];
+      sectorRow.hidden = !(all.find((i) => i.value === 'delivery').checked || !all.some((i) => i.checked));
+    };
+    const el = h('div', { 'aria-label': `Roles for ${s.name}`, onchange: sync },
+      h('div', { class: 'roles', role: 'group' }, h('span', { class: 'muted' }, 'Roles:'), boxes),
+      h('div', { class: 'roles', role: 'group' }, h('span', { class: 'muted' }, 'Or a group of its own:'), groups), sectorRow,
+      h('div', { class: 'row' }, act('Save roles', async () => {
+        const chosen = [...inputs(boxes), ...inputs(groups)].filter((i) => i.checked).map((i) => i.value);
+        const picked = sectorRow.hidden ? [] : inputs(sectors).filter((i) => i.checked).map((i) => Number(i.value));
+        await api(`/api/admin/staff/${s.id}/roles`, { method: 'PUT', body: { roles: chosen, sectors: picked } });
+        said.textContent = chosen.length ? 'Saved' : 'Saved: all roles';
+      }), said));
+    sync();
+    return el;
   };
   const run = (s, action, label, cls) => act(label, async () => {
     if (action === 'remove' && !confirm(`Remove ${s.name}? They are signed out at once.`)) return;
@@ -396,7 +533,7 @@ async function activity() {
   show(h('h1', {}, 'Recent activity'), h('ul', { class: 'list' }, rows.map((a) => h('li', {}, `${when(a.at)} · ${a.actor || 'unknown'} · ${a.action} ${a.target} · ${a.ip}`))));
 }
 
-const routes = { items, item, categories, orders, chats, chat, profile, team, performance, activity };
+const routes = { items, item, categories, orders, chats, chat, deliveries, tracking, profile, team, performance, activity };
 async function route() {
   onLive = () => {};
   clearInterval(timer);
@@ -409,7 +546,7 @@ async function route() {
   if (!me.user) return start();
   session.user = me.user;
   banner.hidden = !me.user.viewOnly;
-  const links = [can('items') && ['items', 'Items'], isOwner() && ['categories', 'Categories'], can('delivery', 'payments') && ['orders', 'Orders'], can('chats') && ['chats', 'Chats'],
+  const links = [can('items') && ['items', 'Items'], isOwner() && ['categories', 'Categories'], can('delivery', 'payments') && ['orders', 'Orders'], can('chats') && ['chats', 'Chats'], isCourier() && ['deliveries', 'Deliveries'], (isOwner() || isSupervisor()) && ['tracking', 'Tracking'],
     ...(isOwner() ? [['team', 'Admins'], ['performance', 'Performance'], ['activity', 'Activity']] : []), ['profile', 'Profile']].filter(Boolean);
   const name = asked || links[0][0];
   nav.replaceChildren(...links.map(([r, t]) => h('a', { href: `#/${r}`, 'aria-current': r === name && 'page', class: r === 'profile' && 'profile-link' }, t)),
@@ -428,11 +565,12 @@ async function start() {
   session.user = me.user && !me.setupRequired ? me.user : null;
   live?.close();
   drawWho();
+  bell.show(Boolean(session.user));
   await drawNotes();
   if (me.user && me.setupRequired) { nav.replaceChildren(); return setupTwoStep(); }
   if (session.user) {
     live = new EventSource('/api/admin/events');
-    live.onmessage = () => { onLive(); drawNotes(); };
+    live.onmessage = () => { onLive(); drawNotes(); bell.refresh(); };
     live.onopen = () => { onLive(); drawNotes(); };
   }
   return route();

@@ -19,6 +19,7 @@ const EYE = ['M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z', 'M12 9a3 3 0 1 
 const ICONS = {
   eye: EYE, 'eye-off': [...EYE, 'M4 4l16 16'],
   home: ['M3 11.5 12 4l9 7.5', 'M5.5 10v10h4.5v-6h4v6h4.5V10'],
+  bell: ['M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9', 'M10.3 21a1.9 1.9 0 0 0 3.4 0'],
   cart: ['M3 4h2.2l2.3 10.6a1 1 0 0 0 1 .8h8.6a1 1 0 0 0 1-.8L19.8 7.5H6', 'M9.5 20h.01M17 20h.01'],
 };
 export function icon(name) {
@@ -161,7 +162,7 @@ export const mapUrl = (lat, lon) => `https://www.google.com/maps/search/?api=1&q
 export function locationLinks(lat, lon) {
   const url = mapUrl(lat, lon);
   const said = h('span', { class: 'muted', 'aria-live': 'polite' });
-  return h('div', { class: 'row' }, h('a', { class: 'button ghost', href: url, target: '_blank', rel: 'noopener noreferrer' }, 'Open location'),
+  return h('div', { class: 'row loc-box' }, h('a', { class: 'button ghost', href: url, target: '_blank', rel: 'noopener noreferrer' }, 'Open location'),
     act('Share location', async () => {
       if (navigator.share) { await navigator.share({ title: 'Delivery location', url }).catch(() => {}); return; }
       await navigator.clipboard.writeText(url);
@@ -169,7 +170,18 @@ export function locationLinks(lat, lon) {
     }), said);
 }
 
-export function chatBox(messages, mineIsStaff) {
+// A live map in a rounded square. The marker is at (lat, lon); other points only widen the view.
+export function mapBox(lat, lon, others = []) {
+  const pts = [[lat, lon], ...others.map((o) => [o.lat, o.lon])];
+  const lats = pts.map((p) => p[0]), lons = pts.map((p) => p[1]);
+  const area = [Math.min(...lons) - 0.004, Math.min(...lats) - 0.0025, Math.max(...lons) + 0.004, Math.max(...lats) + 0.0025].map((n) => n.toFixed(6)).join(',');
+  return h('div', { class: 'loc-box' }, h('iframe', { title: 'Map', loading: 'lazy', sandbox: 'allow-scripts allow-same-origin',
+    src: `https://www.openstreetmap.org/export/embed.html?bbox=${encodeURIComponent(area)}&layer=mapnik&marker=${Number(lat)}%2C${Number(lon)}` }));
+}
+// The digits of a code in rounded squares.
+export const codeDigits = (code) => h('div', { class: 'code-digits', 'aria-label': `Code ${code.split('').join(' ')}` }, [...code].map((d) => h('span', { class: 'square' }, d)));
+
+export function chatBox(messages, mineIsStaff, meId = null) {
   const box = h('div', { class: 'chat', 'aria-live': 'polite' });
   let last = 0;
   let busy = false;
@@ -177,7 +189,7 @@ export function chatBox(messages, mineIsStaff) {
     for (const m of list) {
       if (m.id <= last) continue;
       last = m.id;
-      box.append(h('div', { class: `msg ${m.fromStaff === mineIsStaff ? 'mine' : ''}` },
+      box.append(h('div', { class: `msg ${(meId ? m.senderId === meId : m.fromStaff === mineIsStaff) ? 'mine' : ''}` },
         avatar(m.senderId),
         h('div', {},
           h('div', { class: 'muted' }, `${m.senderName || 'A2A Shop'} · ${when(m.createdAt)}`),
