@@ -364,4 +364,17 @@ CREATE TABLE IF NOT EXISTS call_signals (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS call_signals_to ON call_signals (to_user, id);
+-- Item deals: one supervisor-made price cut per item, either a percentage or a fixed amount of money off.
+CREATE TABLE IF NOT EXISTS item_deals (
+  id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  item_id    bigint NOT NULL UNIQUE REFERENCES items ON DELETE CASCADE,
+  percent    int CHECK (percent BETWEEN 1 AND 90),
+  off_kes    int CHECK (off_kes > 0),
+  active     boolean NOT NULL DEFAULT true,
+  created_by bigint REFERENCES users ON DELETE SET NULL,
+  updated_by bigint REFERENCES users ON DELETE SET NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CHECK ((percent IS NULL) <> (off_kes IS NULL))
+);
 CREATE INDEX IF NOT EXISTS orders_offer ON orders (user_id, offer_id) WHERE offer_id IS NOT NULL;

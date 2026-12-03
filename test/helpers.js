@@ -80,7 +80,7 @@ export function browser(base) {
       if (data?.csrf) b.csrf = data.csrf;
       return { status: r.status, data, headers: r.headers };
     },
-    get: (p, o) => b.req('GET', p, o), post: (p, body, o) => b.req('POST', p, { body, ...o }), put: (p, body, o) => b.req('PUT', p, { body, ...o }), del: (p) => b.req('DELETE', p),
+    get: (p, o) => b.req('GET', p, o), post: (p, body, o) => b.req('POST', p, { body, ...o }), put: (p, body, o) => b.req('PUT', p, { body, ...o }), patch: (p, body, o) => b.req('PATCH', p, { body, ...o }), del: (p) => b.req('DELETE', p),
   };
   return b;
 }

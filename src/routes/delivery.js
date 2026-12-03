@@ -36,7 +36,28 @@ bell('/api/admin/notifications', [staff]);
 
 // ---------- the nearest place name for a location (OpenStreetMap's free lookup) ----------
 const placeCache = new Map();
+// A place the customer typed: where it is on the map, so they get the same preview as with their live location.
+const searchCache = new Map();
+async function findTyped(req, res) {
+  const text = v.str(req.query.q, 'Place', { min: 3, max: 200 });
+  const key = text.toLowerCase();
+  if (searchCache.has(key)) return res.json(searchCache.get(key));
+  let found = { found: false };
+  if (process.env.NODE_ENV !== 'test') {
+    try {
+      await hit('place-global', 50, 60);
+      const r = await fetch(`https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&countrycodes=ke&q=${encodeURIComponent(text)}`,
+        { headers: { 'user-agent': `A2AShop/1.0 (${config.publicUrl})`, 'accept-language': 'en' }, signal: AbortSignal.timeout(4000) });
+      const [hit1] = r.ok ? await r.json() : [];
+      if (hit1) found = { found: true, lat: Number(Number(hit1.lat).toFixed(6)), lon: Number(Number(hit1.lon).toFixed(6)), name: String(hit1.display_name || '').split(',').slice(0, 3).join(',').slice(0, 120) };
+    } catch { /* not found: the customer can still use the written details */ }
+  }
+  if (searchCache.size > 500) searchCache.clear();
+  if (found.found) searchCache.set(key, found);
+  res.json(found);
+}
 delivery.get('/api/place', client, limit('place', 20, 60), async (req, res) => {
+  if (req.query.q) return findTyped(req, res);
   const lat = Number(req.query.lat), lon = Number(req.query.lon);
   if (!(Math.abs(lat) <= 90) || !(Math.abs(lon) <= 180)) throw new v.HttpError(400, 'That location is not valid');
   const key = `${lat.toFixed(4)},${lon.toFixed(4)}`;
@@ -163,6 +184,19 @@ delivery.post('/api/admin/courier/phone', ...courier, limit('courier-phone', 10,
   await query('UPDATE users SET contact_phone = $2 WHERE id = $1', [req.user.id, p]);
   res.sendStatus(204);
 });
+// The customer can change where their order goes until the deliverer has collected it from the shop.
+delivery.patch('/api/orders/:ref/location', client, limit('order-location', 20, 600), async (req, res) => {
+  const text = v.str(req.body.delivery, 'Delivery details', { min: 3, max: 300, multiline: true });
+  const where = req.body.location ? coords(req.body.location) : null;
+  const done = await query(
+    `UPDATE orders SET delivery = $3, lat = $4, lon = $5
+      WHERE user_id = $2 AND delivery_mode = 'physical' AND status IN ('pending', 'paid') AND coalesce(dispatch, 'none') IN ('none', 'new', 'ready', 'assigned')
+        AND (ref = $1 OR (batch_ref IS NOT NULL AND batch_ref = (SELECT batch_ref FROM orders WHERE ref = $1 AND user_id = $2)))`,
+    [String(req.params.ref), req.user.id, text, where?.lat ?? null, where?.lon ?? null]);
+  if (!done.rowCount) throw new v.HttpError(409, 'The deliverer has already collected this order, so the location can no longer be changed.');
+  res.sendStatus(204);
+});
+
 // ---------- in-shop voice call ----------
 // Only the customer and the deliverer of an order that is on its way can call each other, and only through the shop:
 // neither sees the other's phone number. The server passes the set-up messages along; the voice goes phone to phone.

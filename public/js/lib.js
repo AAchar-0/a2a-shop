@@ -214,6 +214,7 @@ export function form(fields, submitLabel, onSubmit, { lock = false, editLabel = 
       if (button.disabled) return;
       error.textContent = '';
       button.disabled = true;
+      button.textContent = 'Please wait…';
       try { await onSubmit(Object.fromEntries(new FormData(el)), el); if (lock) settleAfterSave(button, el, { editLabel }); } catch (err) {
         error.textContent = err.message;
         // A wrong code turns its boxes red and shakes them; the person can type again straight away.
@@ -223,6 +224,7 @@ export function form(fields, submitLabel, onSubmit, { lock = false, editLabel = 
           const box = el.querySelector('input[name="code"]'); box.value = ''; box.dispatchEvent(new Event('input', { bubbles: false })); code.classList.add('wrong'); box.focus();
         }
       }
+      button.textContent = submitLabel;
       button.disabled = false;
     },
   }, fields, h('div', { class: 'row actions' }, button), error);
@@ -255,10 +257,18 @@ export function field(label, name, attrs = {}) {
 export const act = (label, fn, cls = 'ghost') => h('button', {
   type: 'button', class: cls,
   onclick: async (e) => {
+    // The status is shown inside the button itself: working, then done or failed, then the label comes back.
     const b = e.currentTarget;
     b.disabled = true;
-    try { await fn(); } catch (err) { alert(err.message); }
-    b.disabled = false;
+    b.setAttribute('aria-busy', 'true');
+    const original = [...b.childNodes];
+    b.textContent = 'Please wait…';
+    let result = '✓ Done';
+    try { await fn(); } catch (err) { result = 'Failed, try again'; alert(err.message); }
+    if (!b.isConnected) return; // the page moved on
+    b.removeAttribute('aria-busy');
+    b.textContent = result;
+    setTimeout(() => { b.replaceChildren(...original); b.disabled = false; }, result === '✓ Done' ? 900 : 2200);
   },
 }, label);
 

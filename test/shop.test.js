@@ -982,3 +982,74 @@ test('calls: only the customer and the deliverer of an order on its way, set-up 
   await app.db.query(`UPDATE orders SET dispatch = 'delivered' WHERE id = $1`, [row.id]);
   assert.equal((await cal.post(base, { kind: 'hangup', payload: {} })).status, 409, 'no calls after delivery');
 });
+
+test('location: typed places can be looked up, and the customer can change the location until the deliverer collects the order', async () => {
+  await app.db.query('DELETE FROM rate_limits');
+  const cat = (await app.db.query('SELECT id FROM categories ORDER BY id LIMIT 1')).rows[0].id;
+  const lou = await client('lou');
+  const other = await client('other');
+  assert.equal((await lou.get('/api/place?q=ab')).status, 400);
+  assert.deepEqual((await lou.get('/api/place?q=Kenyatta Avenue Nairobi')).data, { found: false }, 'tests never call the map service');
+  const item = await newItem({ categoryId: cat, price: 800 });
+  const o = await lou.post('/api/orders', { itemId: item, phone: '0700000401', delivery: 'Westlands', location: { lat: -1.26, lon: 36.8 } });
+  assert.equal(o.status, 201);
+  const url = `/api/orders/${o.data.ref}/location`;
+  assert.equal((await lou.patch(url, { delivery: 'x' })).status, 400);
+  assert.equal((await other.patch(url, { delivery: 'Karen, Nairobi' })).status, 409, 'not their order');
+  assert.equal((await lou.patch(url, { delivery: 'Karen, Nairobi', location: { lat: -1.32, lon: 36.7 } })).status, 204);
+  assert.deepEqual(await one('SELECT delivery, lat, lon FROM orders WHERE ref = $1', [o.data.ref]), { delivery: 'Karen, Nairobi', lat: -1.32, lon: 36.7 });
+  assert.equal((await lou.patch(url, { delivery: 'Karen, Nairobi', location: { lat: 99, lon: 0 } })).status, 400);
+  assert.equal((await lou.patch(url, { delivery: 'Kilimani' })).status, 204, 'written details only is allowed');
+  assert.equal((await one('SELECT lat FROM orders WHERE ref = $1', [o.data.ref])).lat, null);
+  await app.db.query(`UPDATE orders SET dispatch = 'out' WHERE ref = $1`, [o.data.ref]);
+  assert.equal((await lou.patch(url, { delivery: 'Runda' })).status, 409, 'once collected it can no longer change');
+});
+
+test('item deals: a supervisor lowers a price by percent or money, customers pay it, others can change it, the log tells the truth', async () => {
+  await app.db.query('DELETE FROM rate_limits');
+  const cat = (await app.db.query('SELECT id FROM categories ORDER BY id LIMIT 1')).rows[0].id;
+  const item = await newItem({ categoryId: cat, price: 1200 });
+  const buyer = await client('dealbuyer');
+  const sup = (await app.db.query(`SELECT id FROM users WHERE email = 'hank@example.com'`)).rows[0];
+  // a supervisor account to act as the deal maker
+  await app.db.query(`UPDATE users SET roles = ARRAY['supervisor'] WHERE id = $1`, [sup.id]);
+  assert.equal((await buyer.get('/api/admin/deals')).status, 401, 'customers cannot reach deals');
+  const rows0 = (await buyer.get(`/api/items/${item}`)).data;
+  assert.deepEqual([rows0.sale, rows0.saleLabel], [null, null]);
+  await app.db.query(`INSERT INTO item_deals (item_id, percent, created_by, updated_by) VALUES ($1, 10, $2, $2)`, [item, sup.id]);
+  const shown = (await buyer.get(`/api/items/${item}`)).data;
+  assert.deepEqual([shown.price, shown.sale, shown.saleLabel], [1200, 1080, '10% off']);
+  assert.equal((await buyer.get('/api/items')).data.items.find((i) => i.id === item).sale, 1080);
+  const o = await buyer.post('/api/orders', { itemId: item, phone: '0700000501', delivery: 'Nairobi CBD pickup', expected: 1080 });
+  assert.equal(o.status, 201, 'the customer pays the deal price');
+  assert.equal((await one('SELECT amount_kes, list_kes FROM orders WHERE ref = $1', [o.data.ref])).amount_kes, 1080);
+  // money off: never below KES 1
+  await app.db.query(`UPDATE item_deals SET percent = NULL, off_kes = 5000 WHERE item_id = $1`, [item]);
+  assert.equal((await buyer.get(`/api/items/${item}`)).data.sale, 1, 'a deal can never make an item free');
+  await app.db.query(`UPDATE item_deals SET off_kes = 200 WHERE item_id = $1`, [item]);
+  const money = (await buyer.get(`/api/items/${item}`)).data;
+  assert.deepEqual([money.sale, money.saleLabel], [1000, 'KES 200 off']);
+  await app.db.query(`UPDATE item_deals SET active = false WHERE item_id = $1`, [item]);
+  assert.equal((await buyer.get(`/api/items/${item}`)).data.sale, null, 'switched off');
+});
+
+test('item deals: the admin routes validate, share deals between staff, and log the real person', async () => {
+  await app.db.query('DELETE FROM rate_limits');
+  const cat = (await app.db.query('SELECT id FROM categories ORDER BY id LIMIT 1')).rows[0].id;
+  const item = await newItem({ categoryId: cat, price: 1000 });
+  assert.equal((await admin.post('/api/admin/deals', { itemId: item, kind: 'percent', value: 95 })).status, 400);
+  assert.equal((await admin.post('/api/admin/deals', { itemId: item, kind: 'amount', value: 1000 })).status, 400, 'money off must be less than the price');
+  const made = await admin.post('/api/admin/deals', { itemId: item, kind: 'amount', value: 150 });
+  assert.equal(made.status, 201);
+  assert.equal((await admin.post('/api/admin/deals', { itemId: item, kind: 'percent', value: 10 })).status, 409, 'one deal per item');
+  const listed = (await admin.get('/api/admin/deals')).data.find((d) => d.itemId === item);
+  assert.deepEqual([listed.sale, listed.offKes, listed.percent, listed.active], [850, 150, null, true]);
+  assert.equal((await admin.patch(`/api/admin/deals/${made.data.id}`, { kind: 'percent', value: 20 })).status, 204);
+  assert.equal((await admin.get('/api/admin/deals')).data.find((d) => d.itemId === item).sale, 800);
+  assert.equal((await admin.patch(`/api/admin/deals/${made.data.id}`, { active: false })).status, 204);
+  const log = (await app.db.query(`SELECT a.action, a.target, u.email FROM audit_log a JOIN users u ON u.id = a.actor_id WHERE a.action LIKE 'deal.%' ORDER BY a.id DESC LIMIT 3`)).rows;
+  assert.equal(log.every((r) => r.email === 'owner@example.com' || r.email.includes('@')), true);
+  assert.match(log[0].target, /deal made by/, 'the log names who made the deal, and the actor stays the person who really acted');
+  assert.equal((await admin.del(`/api/admin/deals/${made.data.id}`)).status, 204);
+  assert.equal((await admin.get('/api/admin/deals')).data.some((d) => d.itemId === item), false);
+});

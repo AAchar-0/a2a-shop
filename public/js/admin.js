@@ -407,6 +407,51 @@ async function tracking() {
 
 // ---- Offers (main admin): a percentage off for admins, supervisors or deliverers who buy from the shop ----
 const GROUP_NAMES = { admin: 'Admins', supervisor: 'Supervisors', deliverer: 'Deliverers' };
+// Item deals: a supervisor, or an admin who manages items, lowers one item's price for everyone.
+async function dealsPage() {
+  const list = await api('/api/admin/deals');
+  let chosen = null;
+  const picked = h('p', { class: 'muted', 'aria-live': 'polite' }, 'No item chosen yet.');
+  const results = h('ul', { class: 'list' });
+  const search = h('input', { type: 'search', placeholder: 'Search items by name', 'aria-label': 'Search items' });
+  let wait = null;
+  const look = async () => {
+    const found = await api(`/api/admin/deals/items?q=${encodeURIComponent(search.value.trim())}`);
+    results.replaceChildren(...found.map((i) => h('li', { class: 'row' }, h('span', { class: 'grow' }, `${i.title} · ${money(i.price)}`),
+      h('button', { type: 'button', class: 'second', onclick: () => { chosen = i; picked.textContent = `Chosen: ${i.title} (${money(i.price)})`; results.replaceChildren(); } }, 'Choose'))));
+    if (!found.length) results.replaceChildren(h('li', { class: 'muted' }, 'No items match.'));
+  };
+  search.addEventListener('input', () => { clearTimeout(wait); wait = setTimeout(() => look().catch(() => {}), 300); });
+  const make = form([
+    field('Type of deal', 'kind', { tag: 'select', options: [['percent', 'Percent off'], ['amount', 'Money off (KES)']] }),
+    field('How much (percent 1 to 90, or KES)', 'value', { type: 'number', required: true, min: '1', value: '10' }),
+  ], 'Add deal', async (f) => {
+    if (!chosen) throw new Error('Choose an item first');
+    await api('/api/admin/deals', { method: 'POST', body: { itemId: chosen.id, kind: f.kind, value: Number(f.value) } });
+    toast('Published successfully');
+    go('#/deals');
+  });
+  const row = (d) => {
+    const edit = form([
+      field('Type of deal', 'kind', { tag: 'select', options: [['percent', 'Percent off'], ['amount', 'Money off (KES)']], value: d.percent ? 'percent' : 'amount' }),
+      field('How much', 'value', { type: 'number', required: true, min: '1', value: String(d.percent || d.offKes) }),
+    ], 'Save deal', async (f) => { await api(`/api/admin/deals/${d.id}`, { method: 'PATCH', body: { kind: f.kind, value: Number(f.value) } }); toast('Published successfully'); }, { lock: true, editLabel: 'Edit deal' });
+    return h('li', {},
+      h('div', { class: 'row' }, h('strong', { class: 'grow' }, d.title), h('span', { class: 'tag' }, d.active ? 'on' : 'off')),
+      h('div', { class: 'price' }, h('s', { class: 'was' }, money(d.price)), ' ', money(d.sale), h('span', { class: 'tag offer' }, d.percent ? `${d.percent}% off` : `KES ${d.offKes} off`)),
+      h('div', { class: 'muted' }, `Made by ${d.createdBy || 'someone who has left'} · last changed by ${d.changedBy || 'someone who has left'}, ${when(d.updatedAt)}`),
+      h('details', {}, h('summary', {}, 'Change this deal'), edit),
+      h('div', { class: 'row' }, act(d.active ? 'Switch off' : 'Switch on', async () => { await api(`/api/admin/deals/${d.id}`, { method: 'PATCH', body: { active: !d.active } }); go('#/deals'); }),
+        act('Delete', async () => { if (confirm('Delete this deal?')) { await api(`/api/admin/deals/${d.id}`, { method: 'DELETE' }); go('#/deals'); } }, 'danger')));
+  };
+  show(h('h1', {}, 'Item deals'),
+    h('p', { class: 'muted' }, 'Lower the price of one item for everyone. Customers see the real price struck through, the new price and the deal. Supervisors, admins who manage items and the main admin all see and change the same deals. The activity log records who made each change.'),
+    h('div', { class: 'panel' }, h('h2', {}, 'New deal'), search, results, picked, make),
+    h('h2', {}, 'Current deals'),
+    h('ul', { class: 'list' }, list.length ? list.map(row) : h('li', { class: 'muted' }, 'No deals yet.')));
+  look().catch(() => {});
+}
+
 async function offersPage() {
   const [{ offers: list, linked }, cats] = await Promise.all([api('/api/admin/offers'), api('/api/categories')]);
   const groupOptions = Object.entries(GROUP_NAMES);
@@ -613,7 +658,7 @@ async function activity() {
   show(h('h1', {}, 'Recent activity'), h('ul', { class: 'list' }, rows.map((a) => h('li', {}, `${when(a.at)} · ${a.actor || 'unknown'} · ${a.action} ${a.target} · ${a.ip}`))));
 }
 
-const routes = { items, item, categories, offers: offersPage, orders, chats, chat, deliveries, tracking, profile, team, performance, activity };
+const routes = { items, item, categories, offers: offersPage, deals: dealsPage, orders, chats, chat, deliveries, tracking, profile, team, performance, activity };
 async function route() {
   onLive = () => {};
   clearInterval(timer);
@@ -626,7 +671,7 @@ async function route() {
   if (!me.user) return start();
   session.user = me.user;
   banner.hidden = !me.user.viewOnly;
-  const links = [can('items') && ['items', 'Items'], isOwner() && ['categories', 'Categories'], isOwner() && ['offers', 'Offers'], can('delivery', 'payments') && ['orders', 'Orders'], can('chats') && ['chats', 'Chats'], isCourier() && ['deliveries', 'Deliveries'], (isOwner() || isSupervisor()) && ['tracking', 'Tracking'],
+  const links = [can('items') && ['items', 'Items'], isOwner() && ['categories', 'Categories'], isOwner() && ['offers', 'Offers'], (can('items') || isSupervisor()) && ['deals', 'Deals'], can('delivery', 'payments') && ['orders', 'Orders'], can('chats') && ['chats', 'Chats'], isCourier() && ['deliveries', 'Deliveries'], (isOwner() || isSupervisor()) && ['tracking', 'Tracking'],
     ...(isOwner() ? [['team', 'Admins'], ['performance', 'Performance'], ['activity', 'Activity']] : []), ['profile', 'Profile']].filter(Boolean);
   const name = asked || links[0][0];
   nav.replaceChildren(...links.map(([r, t]) => (r === 'profile'

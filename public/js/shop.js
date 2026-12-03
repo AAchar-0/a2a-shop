@@ -15,7 +15,7 @@ const bell = createBell('/api/notifications');
 let pollTimer = null;
 // The offers this customer can still use. Prices are worked out with the same code the server charges with.
 let myOffers = [];
-const dealsFor = (items) => priceWith(myOffers, items.map((i) => ({ id: i.id, categoryId: i.categoryId, price: i.price })));
+const dealsFor = (items) => priceWith(myOffers, items.map((i) => ({ id: i.id, categoryId: i.categoryId, price: i.price, sale: i.sale ?? null, label: i.saleLabel ?? null })));
 const dealOf = (i) => dealsFor([i]).get(i.id);
 const totalOf = (items) => [...dealsFor(items).values()].reduce((n, d) => n + d.price, 0);
 const offerLeft = (deal) => myOffers.find((o) => o.id === deal.offerId)?.left ?? 0;
@@ -71,7 +71,7 @@ async function drawNav() {
 }
 
 // The normal price struck through next to the offer price, when this customer has an offer on the item.
-const priceText = (i) => { const d = dealOf(i); return d.percent ? [h('s', { class: 'was', 'aria-label': 'Normal price' }, money(i.price)), ' ', money(d.price), h('span', { class: 'tag offer' }, `-${d.percent}%`)] : money(i.price); };
+const priceText = (i) => { const d = dealOf(i); return d.percent ? [h('s', { class: 'was', 'aria-label': 'Normal price' }, money(i.price)), ' ', money(d.price), h('span', { class: 'tag offer' }, d.label || `${d.percent}% off`)] : money(i.price); };
 const card = (i) => h('a', { class: 'card', href: `#/item/${i.id}` },
   h('div', { class: `photo ${i.soldOut ? 'sold' : ''}` }, i.image && h('img', { src: i.image, alt: i.title, loading: 'lazy', decoding: 'async' })),
   h('div', { class: 'body' }, h('div', {}, i.title), h('div', { class: 'price' }, priceText(i)), i.rating !== null && i.ratings > 0 && stars(i.rating), h('div', { class: 'muted' }, i.category)));
@@ -196,6 +196,17 @@ async function item(id) {
   const cartButton = () => (inCart ? h('a', { class: 'button ghost', href: '#/cart' }, 'In your cart: view cart')
     : act('Add to cart', async () => { await api(`/api/cart/${data.id}`, { method: 'PUT' }); await drawNav(); await route(); }, 'second'));
   let action;
+  let payButton = null;
+  const picker = online ? null : deliveryPicker({ onState: (ok) => { if (payButton) payButton.hidden = !ok; } });
+  const payForm = form([field('M-Pesa phone number', 'phone', { type: 'tel', required: true, placeholder: '0712 345 678', autocomplete: 'tel' }),
+    online ? h('p', { class: 'muted' }, 'This item is sent to you online, so no delivery details are needed.') : picker.el],
+  `Pay ${money(pay)}`, async (f) => {
+    const where = picker?.get() ?? { delivery: '', location: null };
+    const order = await api('/api/orders', { method: 'POST', body: { itemId: data.id, expected: pay, phone: f.phone, delivery: where.delivery, location: where.location } });
+    go(`#/order/${order.ref}`);
+  });
+  payButton = payForm.querySelector('button[type=submit]');
+  payButton.hidden = Boolean(picker); // the Pay button appears once the location step is done
   if (data.soldOut) {
     action = [h('p', { class: 'tag' }, 'Out of stock'), h('p', {}, 'Someone has already bought this item.'),
       act('Request a similar product', () => { aboutItem = data; go('#/chat'); }, 'second')];
@@ -206,19 +217,7 @@ async function item(id) {
   } else {
     action = [config.paymentsTestMode && h('p', { class: 'safety' }, 'M-Pesa is running in test mode. No real money is taken and nothing is delivered yet.'),
       data.onHold && h('p', { class: 'safety' }, 'Another customer is paying for this item right now.'),
-      form([field('M-Pesa phone number', 'phone', { type: 'tel', required: true, placeholder: '0712 345 678', autocomplete: 'tel' }),
-        online ? h('p', { class: 'muted' }, 'This item is sent to you online, so no delivery details are needed.')
-          : field('Delivery details', 'delivery', { tag: 'textarea', required: true, minlength: '3', maxlength: '300', placeholder: 'Town, street or pickup point' })],
-      `Pay ${money(pay)}`, async (f) => {
-        let location = null;
-        if (!online) {
-          const answer = await confirmDelivery({ ...data, price: pay }, f);
-          if (!answer) return; // they went back to change something
-          location = answer.location;
-        }
-        const order = await api('/api/orders', { method: 'POST', body: { itemId: data.id, expected: pay, ...f, location } });
-        go(`#/order/${order.ref}`);
-      })];
+      payForm];
   }
   if (session.user && !data.soldOut) action = [h('p', { class: 'row' }, cartButton()), ...action];
   show(h('div', { class: 'two' },
@@ -232,62 +231,106 @@ async function item(id) {
   if (reviews) view.append(h('div', { class: 'narrow' }, reviews));
 }
 
-// The last look before paying for something that will be delivered: the details, and where the phone says
-// the customer is right now. The location is read once, only here, and sharing it is optional.
-function confirmDelivery(data, f) {
-  return new Promise((resolve) => {
-    let location = null;
-    let confirmed = false;
-    const map = h('div', {});
-    const said = h('p', { class: 'muted', 'aria-live': 'polite' }, 'Optional: share your live location so the deliverer can find you easily.');
-    const near = h('p', { class: 'place', 'aria-live': 'polite' });
-    const use = h('button', { type: 'button', class: 'second', onclick: () => locate() }, 'Use my live location');
-    const sure = h('button', { type: 'button', hidden: true, onclick: () => {
-      confirmed = true;
-      sure.hidden = true;
-      said.textContent = 'Location confirmed. The shop and your deliverer will see it with your order.';
-      ok.textContent = 'Confirm and pay';
-    } }, 'Confirm to use this location');
-    const ok = h('button', { type: 'button', onclick: () => finish({ location: confirmed ? location : null }) }, 'Pay without location');
-    const box = h('dialog', { class: 'confirm', 'aria-labelledby': 'confirm-title' },
-      h('h2', { id: 'confirm-title' }, 'Confirm delivery details'),
-      h('p', {}, h('strong', {}, data.title), ` · ${money(data.price)}`),
-      h('p', {}, `M-Pesa phone: ${f.phone}`), h('p', { class: 'pre' }, `Deliver to: ${f.delivery}`),
-      map, near, said, h('div', { class: 'row actions' }, sure, ok, use, h('button', { type: 'button', class: 'ghost', onclick: () => finish(null) }, 'Back')));
-    function finish(result) { box.close(); box.remove(); window.removeEventListener('hashchange', leave); resolve(result); }
-    const leave = () => finish(null);
-    function locate() {
-      location = null;
-      confirmed = false;
-      map.replaceChildren();
-      near.textContent = '';
-      sure.hidden = true;
-      ok.textContent = 'Pay without location';
-      use.disabled = true;
-      said.textContent = 'Finding your location. Allow it if your browser asks.';
-      const failed = () => {
-        use.disabled = false;
-        use.textContent = 'Try location again';
-        said.textContent = 'We could not get your location. Allow location in your browser and try again, or pay with the written details only.';
-      };
-      if (!navigator.geolocation) return failed();
-      navigator.geolocation.getCurrentPosition(async ({ coords }) => {
-        const lat = Number(coords.latitude.toFixed(6));
-        const lon = Number(coords.longitude.toFixed(6));
-        location = { lat, lon };
-        map.replaceChildren(mapBox(lat, lon), locationLinks(lat, lon));
-        said.textContent = `This is where you are now (accurate to about ${Math.round(coords.accuracy)} m). Check it, then confirm.`;
-        use.disabled = false;
-        use.textContent = 'Find again';
-        sure.hidden = false;
-        try { const p = await api(`/api/place?lat=${lat}&lon=${lon}`); if (p.name && location) near.textContent = `Nearest place: ${p.name}`; } catch { /* the map is enough */ }
-      }, failed, { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 });
+// The delivery details box and the location choices under it. Typing a place and pressing Enter shows it on a map, the same
+// preview as the live location. Nothing is sent until the customer confirms: "Confirm to use this location" saves it
+// (the button blurs and says "Location saved"), then an "Edit location" button takes its place. "Pay without location" sits
+// beside "Use my live location" so nobody is asked to skip a choice we already offered.
+// onState(ready) tells the page when the Pay button may appear. In saveMode (editing a placed order) onConfirm saves it.
+function deliveryPicker({ delivery = '', location: start = null, onState = () => {}, saveMode = false, onConfirm = null } = {}) {
+  let state = start ? 'confirmed' : 'typing'; // typing | previewing | confirmed | none
+  let location = start;
+  const [label, area] = field('Delivery details', 'delivery', { tag: 'textarea', required: true, minlength: '3', maxlength: '300', placeholder: 'Town, street or pickup point. Press Enter to see it on a map.' });
+  area.value = delivery;
+  const preview = h('div', { class: 'loc-preview' });
+  const said = h('p', { class: 'muted', 'aria-live': 'polite' });
+  const busy = (b, text) => { b.dataset.label ||= b.textContent; b.textContent = text; b.disabled = true; };
+  const idle = (b, text) => { b.textContent = text ?? b.dataset.label; b.disabled = false; delete b.dataset.label; };
+
+  const find = h('button', { type: 'button', class: 'ghost', onclick: () => lookup() }, 'Show on map');
+  const live = h('button', { type: 'button', class: 'second', onclick: () => locate() }, 'Use my live location');
+  const none = h('button', { type: 'button', class: 'ghost', 'aria-pressed': 'false', onclick: () => skip() }, saveMode ? 'Keep written details only' : 'Pay without location');
+  const sure = h('button', { type: 'button', hidden: true, onclick: () => confirm() }, 'Confirm to use this location');
+  const edit = h('button', { type: 'button', class: 'ghost', hidden: true, onclick: () => reopen() }, 'Edit location');
+  const done = h('button', { type: 'button', class: 'ghost', hidden: true, disabled: true }, '✓ Location confirmed');
+  const choices = h('div', { class: 'row actions pair' }, live, none, find);
+  const el = h('div', { class: 'picker' }, label, area, choices, preview, said, h('div', { class: 'row actions pair' }, sure, edit, done));
+
+  function draw() {
+    const confirmed = state === 'confirmed';
+    area.disabled = confirmed;
+    choices.hidden = confirmed;
+    sure.hidden = state !== 'previewing';
+    edit.hidden = !confirmed;
+    done.hidden = !confirmed;
+    none.setAttribute('aria-pressed', String(state === 'none'));
+    none.classList.toggle('chosen', state === 'none');
+    preview.hidden = !location || state === 'none';
+    onState(state === 'confirmed' || state === 'none');
+  }
+  function show(lat, lon, text) {
+    preview.replaceChildren(mapBox(lat, lon), locationLinks(lat, lon));
+    said.textContent = text;
+  }
+  async function lookup() {
+    const q = area.value.trim();
+    if (q.length < 3) { area.reportValidity(); return; }
+    busy(find, 'Searching…');
+    const r = await api(`/api/place?q=${encodeURIComponent(q)}`).catch(() => ({ found: false }));
+    idle(find);
+    location = r.found ? { lat: r.lat, lon: r.lon } : null;
+    state = 'previewing';
+    preview.replaceChildren();
+    if (location) show(location.lat, location.lon, `Found: ${r.name}. Check it, then confirm.`);
+    else said.textContent = 'We could not find that on the map. You can still confirm: your written details will be used.';
+    draw();
+  }
+  function locate() {
+    busy(live, 'Finding your location…');
+    const failed = () => { idle(live, 'Try location again'); said.textContent = 'We could not get your location. Allow location in your browser and try again, or type the place and press Enter.'; };
+    if (!navigator.geolocation) return failed();
+    navigator.geolocation.getCurrentPosition(async ({ coords }) => {
+      const lat = Number(coords.latitude.toFixed(6));
+      const lon = Number(coords.longitude.toFixed(6));
+      location = { lat, lon };
+      state = 'previewing';
+      idle(live, 'Find again');
+      show(lat, lon, `This is where you are now (accurate to about ${Math.round(coords.accuracy)} m). Check it, then confirm.`);
+      let name = null;
+      try { name = (await api(`/api/place?lat=${lat}&lon=${lon}`)).name; } catch { /* the map is enough */ }
+      if (name) said.textContent += ` Nearest place: ${name}.`;
+      if (!area.value.trim()) area.value = name || 'My live location (map pin)'; // so nobody has to type after sharing it
+      draw();
+    }, failed, { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 });
+  }
+  function skip() {
+    if (area.value.trim().length < 3) { area.reportValidity(); return; }
+    location = null; state = 'none'; said.textContent = 'No map location will be sent. The deliverer gets your written details only.'; preview.replaceChildren(); draw();
+  }
+  async function confirm() {
+    if (area.value.trim().length < 3) { area.reportValidity(); return; }
+    sure.disabled = true; sure.classList.add('blurred'); sure.textContent = 'Location saved';
+    try { if (saveMode && onConfirm) await onConfirm({ delivery: area.value.trim(), location }); } catch (e) {
+      sure.classList.remove('blurred'); sure.disabled = false; sure.textContent = 'Confirm to use this location'; said.textContent = e.message; return;
     }
-    box.addEventListener('cancel', (e) => { e.preventDefault(); finish(null); }); // the Escape key
-    window.addEventListener('hashchange', leave);
-    document.body.append(box);
-    box.showModal();
+    setTimeout(() => { sure.classList.remove('blurred'); sure.disabled = false; sure.textContent = 'Confirm to use this location'; state = 'confirmed'; said.textContent = 'Location confirmed. Your deliverer will see it with your order.'; draw(); }, 900);
+  }
+  function reopen() { state = location || area.value ? 'previewing' : 'typing'; said.textContent = ''; draw(); area.focus(); }
+  area.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); lookup(); } });
+  area.addEventListener('input', () => {
+    if (state === 'previewing') { location = null; preview.replaceChildren(); said.textContent = 'Press Enter to see this place on the map, or confirm to use the written details.'; draw(); }
+    if (state === 'none') { state = 'typing'; said.textContent = ''; draw(); }
   });
+  if (start || (saveMode && delivery)) { state = 'confirmed'; said.textContent = ''; if (start) preview.replaceChildren(mapBox(start.lat, start.lon), locationLinks(start.lat, start.lon)); }
+  draw();
+  return { el, get: () => ({ delivery: area.value.trim(), location: state === 'confirmed' ? location : null }), ready: () => state === 'confirmed' || state === 'none' };
+}
+
+// Until the deliverer collects the order from the shop, the customer can still change where it goes.
+function locationEditor(ref, o) {
+  if (o.mode === 'online' || !['pending', 'paid'].includes(o.status) || ['out', 'delivered'].includes(o.dispatch)) return null;
+  const picker = deliveryPicker({ delivery: o.delivery || '', location: o.lat !== null && o.lat !== undefined ? { lat: o.lat, lon: o.lon } : null, saveMode: true,
+    onConfirm: (w) => api(`/api/orders/${encodeURIComponent(ref)}/location`, { method: 'PATCH', body: w }) });
+  return h('div', { class: 'panel' }, h('h2', {}, 'Delivery location'), h('p', { class: 'muted' }, 'You can change this until the deliverer collects your order from the shop.'), picker.el);
 }
 
 const checkoutTitle = (items) => (items.length === 1 ? items[0].title : `${items.length} items`);
@@ -299,24 +342,22 @@ function checkout(items) {
   const physical = items.some((i) => i.mode !== 'online');
   const box = h('dialog', { class: 'confirm', 'aria-labelledby': 'checkout-title' });
   const close = () => { window.removeEventListener('hashchange', close); if (box.open) box.close(); box.remove(); };
+  let payButton = null;
+  const picker = physical ? deliveryPicker({ onState: (ok) => { if (payButton) payButton.hidden = !ok; } }) : null;
   const pay = form([
     field('M-Pesa phone number', 'phone', { type: 'tel', required: true, placeholder: '0712 345 678', autocomplete: 'tel' }),
-    physical ? field('Delivery details', 'delivery', { tag: 'textarea', required: true, minlength: '3', maxlength: '300', placeholder: 'Town, street or pickup point' })
-      : h('p', { class: 'muted' }, 'These items are sent to you online, so no delivery details are needed.'),
+    physical ? picker.el : h('p', { class: 'muted' }, 'These items are sent to you online, so no delivery details are needed.'),
   ], `Pay ${money(total)}`, async (f) => {
-    let location = null;
-    if (physical) {
-      const answer = await confirmDelivery({ title: checkoutTitle(items), price: total }, f);
-      if (!answer) return; // they went back to change something
-      location = answer.location;
-    }
-    const body = { phone: f.phone, delivery: f.delivery || '', location };
+    const where = picker?.get() ?? { delivery: '', location: null };
+    const body = { phone: f.phone, delivery: where.delivery, location: where.location };
     const made = items.length === 1
       ? await api('/api/orders', { method: 'POST', body: { itemId: items[0].id, expected: total, ...body } })
       : await api('/api/orders/batch', { method: 'POST', body: { itemIds: items.map((i) => i.id), expected: total, ...body } });
     close();
     go(items.length === 1 ? `#/order/${made.ref}` : `#/order/${made.ref}/all`);
   });
+  payButton = pay.querySelector('button[type=submit]');
+  payButton.hidden = Boolean(picker); // the Pay button appears once the location step is done
   box.append(h('h2', { id: 'checkout-title' }, 'Pay with M-Pesa'),
     h('ul', { class: 'list' }, items.map((i) => h('li', { class: 'row' }, h('span', { class: 'grow' }, i.title), h('span', { class: 'price' }, deals.get(i.id).percent ? [h('s', { class: 'was' }, money(i.price)), ' ', money(deals.get(i.id).price)] : money(i.price))))),
     h('p', { class: 'price' }, `Total: ${money(total)}`),
@@ -380,10 +421,13 @@ async function order(ref, extra) {
   const group = extra === 'all'; // one payment that covered several items
   const mine = page;
   const box = h('div', { class: 'panel narrow' });
-  show(box);
+  const editBox = h('div', { class: 'narrow' });
+  show(box, editBox);
+  let editor = false;
   for (let tries = 0; mine === page; tries += 1) {
     const o = await api(`/api/orders/${encodeURIComponent(ref)}${group ? '?group=1' : ''}`);
     if (mine !== page) return;
+    if (!editor) { editor = true; const e = locationEditor(ref, o); if (e) editBox.append(e); }
     box.replaceChildren(...[h('h1', {}, STATUS[o.status]), ...(group ? groupLines(o) : orderLine(o).flat()),
       o.delivery && h('p', { class: 'pre' }, `Deliver to: ${o.delivery}`), o.lat !== null && locationLinks(o.lat, o.lon),
       h('p', {}, o.status === 'pending' ? 'Check your phone and enter your M-Pesa PIN. This page will update on its own.'
@@ -407,9 +451,11 @@ async function track(ref) {
   const where = h('div', {});
   const talk = h('div', {});
   const rate = h('div', {});
+  const editBox = h('div', {});
+  let editing = null; // the location editor, there until the deliverer collects the order
   let rated = false;
   let callUi = null;
-  show(h('div', { class: 'panel narrow' }, h('h1', {}, 'Track order'), steps, where, talk, rate));
+  show(h('div', { class: 'panel narrow' }, h('h1', {}, 'Track order'), steps, where, editBox, talk, rate));
   let chatUi = null;
   const draw = async () => {
     const t = await api(`/api/orders/${encodeURIComponent(ref)}/track`);
@@ -430,6 +476,8 @@ async function track(ref) {
     ].flat().filter(Boolean));
     if (t.dispatch === 'out' && t.delivererPhone !== undefined && !callUi) { callUi = callPanel(`/api/orders/${encodeURIComponent(ref)}/call`); where.before(callUi); }
     if (t.dispatch !== 'out' && callUi) { callUi.remove(); callUi = null; }
+    if (['out', 'delivered'].includes(t.dispatch)) { editBox.replaceChildren(); editing = false; }
+    else if (editing === null) { editing = true; const o = await api(`/api/orders/${encodeURIComponent(ref)}`).catch(() => null); const e = o && locationEditor(ref, o); if (e) editBox.append(e); }
     if (t.dispatch === 'delivered' && !rated) { rated = true; const p = await reviewPanel(ref); if (p) rate.replaceChildren(p); }
     if (t.canChat && !chatUi) {
       chatUi = chatBox(`/api/orders/${encodeURIComponent(ref)}/chat`, false, session.user.id);

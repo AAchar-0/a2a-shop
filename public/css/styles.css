@@ -301,3 +301,9 @@ html.viewer-open{overflow:hidden}
 
 /* The cart has its own pay buttons at the bottom, so the speech bubble stays out of the way there. */
 html.has-bar .assistant-bubble{display:none}
+.picker textarea{width:100%}
+.pair{display:flex;flex-wrap:wrap;gap:.5rem}
+.pair button{flex:1 1 9rem}
+.chosen{background:var(--accent-soft);border-color:var(--accent)}
+.blurred{filter:blur(2.5px);transition:filter .2s}
+.loc-preview{margin:.5rem 0}.loc-preview[hidden]{display:none}

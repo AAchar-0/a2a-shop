@@ -7,6 +7,7 @@ import { limit, floodGuard, hit } from '../security/http.js';
 import { safeEqual } from '../security/crypto.js';
 import * as v from '../security/validate.js';
 import { VISIBLE, createOrder, createBatch, handleCallback, postMessage } from '../orders.js';
+import { SALE_SQL } from '../offers.js';
 import { openStream } from '../events.js';
 import { getRates } from '../rates.js';
 
@@ -53,7 +54,7 @@ shop.get('/api/items', async (req, res) => {
     where.push(sort.after(a, `${p(Number(cursor[2]))}::bigint`));
   }
   const rows = await many(
-    `SELECT i.id, i.title, i.price_kes AS price, (i.stock = 0) AS "soldOut", c.name AS category, c.id AS "categoryId",
+    `SELECT i.id, i.title, i.price_kes AS price, ${SALE_SQL}, (i.stock = 0) AS "soldOut", c.name AS category, c.id AS "categoryId",
             CASE WHEN i.hide_rating THEN NULL ELSE (SELECT round(avg(r.rating), 1)::float FROM reviews r JOIN items s ON s.id = r.item_id WHERE s.category_id = i.category_id AND lower(s.title) = lower(i.title)) END AS rating,
             CASE WHEN i.hide_rating THEN 0 ELSE (SELECT count(*)::int FROM reviews r JOIN items s ON s.id = r.item_id WHERE s.category_id = i.category_id AND lower(s.title) = lower(i.title)) END AS ratings,
             (SELECT id FROM item_images WHERE item_id = i.id ORDER BY id LIMIT 1) AS image
@@ -72,7 +73,7 @@ shop.get('/api/items/:id', async (req, res) => {
   const row = await one(
     `SELECT i.id, i.title, i.description, CASE WHEN i.hide_rating THEN NULL ELSE (SELECT round(avg(r.rating), 1)::float FROM reviews r JOIN items s ON s.id = r.item_id WHERE s.category_id = i.category_id AND lower(s.title) = lower(i.title)) END AS rating,
             CASE WHEN i.hide_rating THEN 0 ELSE (SELECT count(*)::int FROM reviews r JOIN items s ON s.id = r.item_id WHERE s.category_id = i.category_id AND lower(s.title) = lower(i.title)) END AS ratings,
-            i.price_kes AS price, i.price_currency AS currency, i.price_amount::float AS amount, (i.stock = 0) AS "soldOut",
+            i.price_kes AS price, ${SALE_SQL}, i.price_currency AS currency, i.price_amount::float AS amount, (i.stock = 0) AS "soldOut",
             (i.stock > 0 AND i.stock = i.reserved) AS "onHold", c.id AS "categoryId", c.name AS category,
             i.action_label AS "actionLabel", i.action_url AS "actionUrl", i.delivery_mode AS "deliveryMode"
        FROM items i JOIN categories c ON c.id = i.category_id WHERE i.id = $1 AND ${VISIBLE()}`, [itemId]);
@@ -144,7 +145,7 @@ shop.get('/media/item/:id/:variant', async (req, res) => {
 // ---------- shopping cart ----------
 shop.get('/api/cart', client, async (req, res) => {
   const rows = await many(
-    `SELECT i.id, i.title, i.price_kes AS price, i.category_id AS "categoryId", i.delivery_mode AS mode, (i.stock = 0) AS "soldOut", (${VISIBLE()}) AS visible,
+    `SELECT i.id, i.title, i.price_kes AS price, ${SALE_SQL}, i.category_id AS "categoryId", i.delivery_mode AS mode, (i.stock = 0) AS "soldOut", (${VISIBLE()}) AS visible,
             (SELECT id FROM item_images WHERE item_id = i.id ORDER BY id LIMIT 1) AS image
        FROM cart_items c JOIN items i ON i.id = c.item_id WHERE c.user_id = $1 ORDER BY c.added_at`, [req.user.id]);
   res.json(rows.map(({ visible, image, ...r }) => ({

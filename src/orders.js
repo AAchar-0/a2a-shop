@@ -8,7 +8,7 @@ import { stkPush, stkQuery } from './mpesa.js';
 import { publish } from './events.js';
 import { giveTurn } from './turns.js';
 import { enterDispatch } from './delivery.js';
-import { priceItems } from './offers.js';
+import { priceItems, SALE_SQL } from './offers.js';
 
 export const VISIBLE = (a = 'i') => `${a}.status = 'published' AND (${a}.sold_out_at IS NULL OR ${a}.sold_out_at > now() - make_interval(days => ${Number(config.soldOutDays)}))`;
 
@@ -35,7 +35,7 @@ export async function createOrder(user, { itemId, phone, delivery, location, exp
   // 1) Reserve one unit.
   const order = await tx(async (db) => {
     await db.query('SELECT pg_advisory_xact_lock(727002, $1)', [user.id % 2147483647]);
-    const { rows: [item] } = await db.query(`SELECT id, category_id, price_kes, stock, reserved, delivery_mode FROM items i WHERE id = $1 AND ${VISIBLE()} FOR UPDATE`, [itemId]);
+    const { rows: [item] } = await db.query(`SELECT id, category_id, price_kes, ${SALE_SQL}, stock, reserved, delivery_mode FROM items i WHERE id = $1 AND ${VISIBLE()} FOR UPDATE`, [itemId]);
     if (!item) throw new HttpError(404, 'This item is no longer available');
     // Dollar and pound prices move with the exchange rate: never charge a different amount from the one shown.
     const deal = (await priceItems(db, user.id, [item])).get(Number(item.id)); // the customer's offer, if they have one
@@ -78,7 +78,7 @@ export async function createBatch(user, { itemIds, phone, delivery, location, ex
     const ids = [...new Set(itemIds)].sort((a, b) => a - b); // a fixed order prevents deadlocks
     const items = [];
     for (const id of ids) {
-      const { rows: [item] } = await db.query(`SELECT id, category_id, title, price_kes, stock, reserved, delivery_mode FROM items i WHERE id = $1 AND ${VISIBLE()} FOR UPDATE`, [id]);
+      const { rows: [item] } = await db.query(`SELECT id, category_id, title, price_kes, ${SALE_SQL}, stock, reserved, delivery_mode FROM items i WHERE id = $1 AND ${VISIBLE()} FOR UPDATE`, [id]);
       if (!item) throw new HttpError(404, 'One of these items is no longer available. Reload your cart.');
       if (item.stock - item.reserved < 1) throw new HttpError(409, item.stock === 0 ? `Sorry, "${item.title}" is out of stock` : `Someone is paying for "${item.title}" right now. Try again in a few minutes.`);
       items.push(item);
