@@ -49,7 +49,7 @@ nav a[aria-current="page"]{background:var(--accent-soft)}
   .menu nav a{padding:.65rem .75rem}
   .menu nav .nav-item{flex-direction:row;justify-content:flex-start;gap:.75rem;font-size:1rem;font-weight:400;width:100%;padding:.65rem .75rem}
   .menu nav .nav-item .nav-label{white-space:normal}
-  .menu nav .profile-link,.menu nav .cart-link,.menu nav .n-cart{display:none}
+  .menu nav .profile-link,.menu nav .n-cart{display:none}
   .menu nav>*{order:0}
   /* The header's bottom border is the scroll progress bar. */
   header{border-bottom-color:var(--line)}
@@ -111,7 +111,7 @@ label{display:block;font-weight:600;margin:.7rem 0 .25rem}
 .grid{align-items:start}
 .sold::after{content:"OUT OF STOCK";position:absolute;inset:0;display:grid;place-items:center;text-align:center;color:#fff;font-weight:800;letter-spacing:.08em;background:rgba(0,0,0,.35);text-shadow:0 1px 4px #000}
 .price{font-weight:800}
-.currency{width:2.25rem;height:2.25rem;padding:0;border-radius:50%;background:transparent;border-color:var(--line);color:var(--ink)}
+.currency{min-width:2.25rem;height:2.25rem;padding:0 .55rem;border-radius:999px;background:var(--btn-neutral);border-color:var(--btn-neutral-line);color:var(--ink)}
 .currency[aria-pressed="true"]{background:var(--accent);color:var(--on)}
 
 /* Currency choice on the price field. */
@@ -178,7 +178,15 @@ button[hidden]{display:none!important}
 .mode{max-width:1108px;margin:1rem auto 0;font-weight:600}
 .mode[hidden]{display:none}
 .tag.urgent{background:var(--danger);color:var(--bg)}
-.notes{max-width:1108px;margin:0 auto}
+.notes,.duty-wrap{max-width:1108px;margin:0 auto}
+.address [hidden]{display:none!important}
+.optional{margin:.75rem 0}.optional summary{cursor:pointer;font-weight:600}
+.saved-addr{display:flex;gap:.75rem;align-items:center;flex-wrap:wrap;padding:.5rem .75rem;margin-bottom:.75rem;border:1px solid var(--accent);border-radius:12px;background:var(--accent-soft)}
+.pickmap{height:240px;border-radius:12px;overflow:hidden;z-index:0}
+.pickbox.enlarged .pickmap{height:min(70vh,520px)}
+.duty{margin:1rem 1rem 0;padding:.6rem .9rem;border:1px solid var(--accent);border-radius:12px;background:color-mix(in srgb,var(--accent) 22%,transparent)}
+.duty ul{list-style:none;padding:0;margin:.5rem 0 0;display:grid;gap:.6rem}
+.duty li{display:flex;gap:.75rem;align-items:center;flex-wrap:wrap}
 .note{border:2px solid var(--danger);border-radius:12px;padding:.6rem .9rem;margin:1rem 1rem 0;background:var(--surface);overflow-wrap:anywhere}
 .qr{width:200px;height:200px;background:#fff;border-radius:8px}
 code{background:var(--second-soft);border-radius:6px;padding:.1rem .35rem;overflow-wrap:anywhere}

@@ -1,6 +1,7 @@
 // The customer side. The part of the address after "#" chooses the page.
 import { callPanel } from './call.js';
-import { h, api, session, money, when, ago, codeDigits, stars, starInput, toast, form, field, act, avatar, footer, chatBox, codeField, foreign, SIGNS, ratesCredit, locationLinks, icon, tabbar, tabName, mapBox, navItem, profileIcon } from './lib.js';
+import { addressFields, addressLine, countryCode } from './address.js';
+import { h, api, session, money, when, ago, codeDigits, stars, starInput, toast, form, field, act, avatar, footer, chatBox, codeField, foreign, SIGNS, ratesCredit, locationLinks, pickMap, icon, tabbar, tabName, mapBox, navItem, profileIcon } from './lib.js';
 import { createBell } from './bell.js';
 import { priceWith } from './offers.js';
 import { startAssistant } from './assistant.js';
@@ -9,6 +10,7 @@ import { openViewer } from './viewer.js';
 const view = document.getElementById('view');
 const nav = document.getElementById('nav');
 let config = {};
+let earlyCategories = null;
 let live;            // live-update connection
 let onLive = () => {};
 const bell = createBell('/api/notifications');
@@ -102,7 +104,8 @@ async function home() {
     [['new', 'Newest first'], ['cheap', 'Price, lowest first'], ['dear', 'Price, highest first']].map(([v, t]) => h('option', { value: v }, t)));
   sort.value = filters.sort;
   const chips = h('div', { class: 'chips' });
-  const categories = await api('/api/categories');
+  const categories = (await earlyCategories) || await api('/api/categories');
+  earlyCategories = null;
   const drawChips = () => chips.replaceChildren(...[{ id: '', name: 'All' }, ...categories].map((c) =>
     h('button', { type: 'button', 'aria-pressed': String(String(c.id) === filters.category), onclick: () => { filters.category = String(c.id); drawChips(); load(); } }, c.name)));
   drawChips();
@@ -119,16 +122,16 @@ function linkButton(action) {
   return h('p', {}, h('a', { class: 'button second', href: action.url, target: web && '_blank', rel: web && 'noopener noreferrer' }, action.label));
 }
 
-// The price, with $ and £ buttons that convert it at today's rate. Pressing the lit button goes back to KES.
+// The price, with KES, $ and £ buttons. KES is the real price; the others convert it at today's rate.
 function priceBlock(data, rates, deal) {
   const shown = h('span', { class: 'price', 'aria-live': 'polite' });
   const note = h('p', { class: 'muted' });
   let current = 'KES';
   // If the admin set the price in this currency, show exactly what they typed.
   const inCurrency = (c) => (data.currency === c ? data.amount : data.price / rates.kes[c]);
-  const buttons = ['USD', 'GBP'].filter((c) => rates?.kes[c]).map((c) => h('button', { type: 'button', class: 'currency', 'data-currency': c,
-    'aria-label': c === 'USD' ? 'Show price in US dollars' : 'Show price in British pounds',
-    onclick: () => { current = current === c ? 'KES' : c; draw(); } }, SIGNS[c]));
+  const names = { KES: 'Show price in Kenyan shillings', USD: 'Show price in US dollars', GBP: 'Show price in British pounds' };
+  const buttons = ['KES', 'USD', 'GBP'].filter((c) => c === 'KES' || rates?.kes[c]).map((c) => h('button', { type: 'button', class: 'currency', 'data-currency': c,
+    'aria-label': names[c], onclick: () => { current = c; draw(); } }, SIGNS[c]));
   function draw() {
     const base = current === 'KES' ? data.price : inCurrency(current);
     const now = current === 'KES' ? deal.price : base * (deal.price / data.price);
@@ -231,15 +234,22 @@ async function item(id) {
   if (reviews) view.append(h('div', { class: 'narrow' }, reviews));
 }
 
-// The delivery details box and the location choices under it. Typing a place and pressing Enter shows it on a map, the same
-// preview as the live location. Nothing is sent until the customer confirms: "Confirm to use this location" saves it
-// (the button blurs and says "Location saved"), then an "Edit location" button takes its place. "Pay without location" sits
-// beside "Use my live location" so nobody is asked to skip a choice we already offered.
+// The delivery details box and the location choices under it. Typing a place and pressing Enter shows it on a map you can tap:
+// tap or drag the pin to choose the exact spot (enlarge the map for more detail) and the address in the box follows it.
+// Nothing is sent until the customer confirms: "Confirm to use this location" saves it (the button blurs and says
+// "Location saved"), then an "Edit location" button takes its place. "Pay without location" sits beside "Use my live location"
+// so nobody is asked to skip a choice we already offered, and it works even with an empty box.
 // onState(ready) tells the page when the Pay button may appear. In saveMode (editing a placed order) onConfirm saves it.
 function deliveryPicker({ delivery = '', location: start = null, onState = () => {}, saveMode = false, onConfirm = null } = {}) {
   let state = start ? 'confirmed' : 'typing'; // typing | previewing | confirmed | none
   let location = start;
-  const [label, area] = field('Delivery details', 'delivery', { tag: 'textarea', required: true, minlength: '3', maxlength: '300', placeholder: 'Town, street or pickup point. Press Enter to see it on a map.' });
+  let pinned = false; // true once the customer chose the spot on the map (or the phone gave a precise one)
+  let map = null;
+  let cc = '';
+  const saved = session.user?.address;
+  const savedLine = addressLine(saved);
+  if (saved?.country) countryCode(saved.country).then((c) => { cc = c.toLowerCase(); }).catch(() => {});
+  const [label, area] = field('Delivery details', 'delivery', { tag: 'textarea', maxlength: '300', placeholder: 'Town, street or pickup point. Press Enter to see it on a map.' });
   area.value = delivery;
   const preview = h('div', { class: 'loc-preview' });
   const said = h('p', { class: 'muted', 'aria-live': 'polite' });
@@ -253,12 +263,15 @@ function deliveryPicker({ delivery = '', location: start = null, onState = () =>
   const edit = h('button', { type: 'button', class: 'ghost', hidden: true, onclick: () => reopen() }, 'Edit location');
   const done = h('button', { type: 'button', class: 'ghost', hidden: true, disabled: true }, '✓ Location confirmed');
   const choices = h('div', { class: 'row actions pair' }, live, none, find);
-  const el = h('div', { class: 'picker' }, label, area, choices, preview, said, h('div', { class: 'row actions pair' }, sure, edit, done));
+  const useSaved = savedLine && h('div', { class: 'saved-addr' }, h('div', { class: 'grow' }, h('strong', {}, 'Your saved address'), h('div', {}, savedLine)),
+    h('button', { type: 'button', class: 'second', onclick: () => { area.value = savedLine; area.dispatchEvent(new Event('input')); lookup(); } }, 'Use this location'));
+  const el = h('div', { class: 'picker' }, useSaved, label, area, choices, preview, said, h('div', { class: 'row actions pair' }, sure, edit, done));
 
   function draw() {
     const confirmed = state === 'confirmed';
     area.disabled = confirmed;
     choices.hidden = confirmed;
+    if (useSaved) useSaved.hidden = confirmed;
     sure.hidden = state !== 'previewing';
     edit.hidden = !confirmed;
     done.hidden = !confirmed;
@@ -267,21 +280,36 @@ function deliveryPicker({ delivery = '', location: start = null, onState = () =>
     preview.hidden = !location || state === 'none';
     onState(state === 'confirmed' || state === 'none');
   }
-  function show(lat, lon, text) {
-    preview.replaceChildren(mapBox(lat, lon), locationLinks(lat, lon));
+  // Show the pin on the interactive map. A pin that is not exact opens the big map and asks for a closer spot.
+  function show(lat, lon, text, zoom = 16) {
+    if (!map) map = pickMap(lat, lon, { zoom, onPick: picked });
+    else map.move(lat, lon, zoom);
+    preview.replaceChildren(map.el, locationLinks(lat, lon));
     said.textContent = text;
+  }
+  async function picked(lat, lon, zoom) {
+    location = { lat, lon }; pinned = true; state = 'previewing';
+    preview.lastChild.replaceWith(locationLinks(lat, lon));
+    said.textContent = 'Looking up that spot…';
+    draw();
+    const r = await api(`/api/place?lat=${lat}&lon=${lon}`).catch(() => ({}));
+    if (r.name) area.value = r.name; // the address in the box follows the pin
+    said.textContent = zoom < 17 && !r.specific ? 'That is still a wide area. Zoom in and tap your exact spot, then confirm.' : 'Pin set. Add a house number or a short description in the box if you like, then confirm.';
   }
   async function lookup() {
     const q = area.value.trim();
-    if (q.length < 3) { area.reportValidity(); return; }
+    if (q.length < 3) { said.textContent = 'Write where to deliver (at least 3 letters), then press Enter.'; area.focus(); return; }
     busy(find, 'Searching…');
-    const r = await api(`/api/place?q=${encodeURIComponent(q)}`).catch(() => ({ found: false }));
+    const r = await api(`/api/place?q=${encodeURIComponent(q)}&cc=${cc || 'ke'}`).catch(() => ({ found: false }));
     idle(find);
     location = r.found ? { lat: r.lat, lon: r.lon } : null;
+    pinned = false;
     state = 'previewing';
     preview.replaceChildren();
-    if (location) show(location.lat, location.lon, `Found: ${r.name}. Check it, then confirm.`);
-    else said.textContent = 'We could not find that on the map. You can still confirm: your written details will be used.';
+    if (location) {
+      show(location.lat, location.lon, r.specific ? `Found: ${r.name}. Check it, then confirm.` : `Found: ${r.name}. That is a general place, not an exact spot. Tap the map where the order should go, then confirm.`, r.specific ? 17 : 15);
+      if (!r.specific) map.enlarge();
+    } else said.textContent = 'We could not find that on the map. Try a nearby landmark, or confirm to use your written details.';
     draw();
   }
   function locate() {
@@ -292,9 +320,12 @@ function deliveryPicker({ delivery = '', location: start = null, onState = () =>
       const lat = Number(coords.latitude.toFixed(6));
       const lon = Number(coords.longitude.toFixed(6));
       location = { lat, lon };
+      pinned = coords.accuracy <= 60;
       state = 'previewing';
       idle(live, 'Find again');
-      show(lat, lon, `This is where you are now (accurate to about ${Math.round(coords.accuracy)} m). Check it, then confirm.`);
+      show(lat, lon, pinned ? `This is where you are now (accurate to about ${Math.round(coords.accuracy)} m). Check it, then confirm.`
+        : `Your phone only knows this to about ${Math.round(coords.accuracy)} m. Tap the map on your exact spot, then confirm.`, pinned ? 18 : 16);
+      if (!pinned) map.enlarge();
       let name = null;
       try { name = (await api(`/api/place?lat=${lat}&lon=${lon}`)).name; } catch { /* the map is enough */ }
       if (name) said.textContent += ` Nearest place: ${name}.`;
@@ -302,22 +333,27 @@ function deliveryPicker({ delivery = '', location: start = null, onState = () =>
       draw();
     }, failed, { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 });
   }
+  // Works with an empty box: the saved address is used, or a note that the meeting point will be agreed in the order chat.
   function skip() {
-    if (area.value.trim().length < 3) { area.reportValidity(); return; }
-    location = null; state = 'none'; said.textContent = 'No map location will be sent. The deliverer gets your written details only.'; preview.replaceChildren(); draw();
+    if (area.value.trim().length < 3) area.value = savedLine.length >= 3 ? savedLine : 'No address given: I will agree a meeting point with the deliverer in the order chat';
+    location = null; pinned = false; state = 'none'; said.textContent = 'No map location will be sent. The deliverer gets your written details only.'; preview.replaceChildren(); draw();
   }
   async function confirm() {
-    if (area.value.trim().length < 3) { area.reportValidity(); return; }
+    if (area.value.trim().length < 3) { said.textContent = 'Write a few words about where to deliver, or use Pay without location.'; area.focus(); return; }
     sure.disabled = true; sure.classList.add('blurred'); sure.textContent = 'Location saved';
     try { if (saveMode && onConfirm) await onConfirm({ delivery: area.value.trim(), location }); } catch (e) {
       sure.classList.remove('blurred'); sure.disabled = false; sure.textContent = 'Confirm to use this location'; said.textContent = e.message; return;
     }
     setTimeout(() => { sure.classList.remove('blurred'); sure.disabled = false; sure.textContent = 'Confirm to use this location'; state = 'confirmed'; said.textContent = 'Location confirmed. Your deliverer will see it with your order.'; draw(); }, 900);
   }
-  function reopen() { state = location || area.value ? 'previewing' : 'typing'; said.textContent = ''; draw(); area.focus(); }
+  function reopen() {
+    state = location || area.value ? 'previewing' : 'typing'; said.textContent = '';
+    if (location) show(location.lat, location.lon, 'Tap the map or drag the pin to change the spot, then confirm.', 17);
+    draw(); area.focus();
+  }
   area.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); lookup(); } });
   area.addEventListener('input', () => {
-    if (state === 'previewing') { location = null; preview.replaceChildren(); said.textContent = 'Press Enter to see this place on the map, or confirm to use the written details.'; draw(); }
+    if (state === 'previewing' && !pinned) { location = null; preview.replaceChildren(); said.textContent = 'Press Enter to see this place on the map, or confirm to use the written details.'; draw(); }
     if (state === 'none') { state = 'typing'; said.textContent = ''; draw(); }
   });
   if (start || (saveMode && delivery)) { state = 'confirmed'; said.textContent = ''; if (start) preview.replaceChildren(mapBox(start.lat, start.lon), locationLinks(start.lat, start.lon)); }
@@ -332,8 +368,6 @@ function locationEditor(ref, o) {
     onConfirm: (w) => api(`/api/orders/${encodeURIComponent(ref)}/location`, { method: 'PATCH', body: w }) });
   return h('div', { class: 'panel' }, h('h2', {}, 'Delivery location'), h('p', { class: 'muted' }, 'You can change this until the deliverer collects your order from the shop.'), picker.el);
 }
-
-const checkoutTitle = (items) => (items.length === 1 ? items[0].title : `${items.length} items`);
 
 // Pay for one cart item or several at once: one phone number and one M-Pesa prompt for everything chosen.
 function checkout(items) {
@@ -515,6 +549,13 @@ async function chat() {
   drawNav();
 }
 
+// The saved address (optional). It is shown at the top when ordering, as plain values.
+function addressPanel(u) {
+  const where = addressFields(u.address);
+  return form([h('p', { class: 'muted' }, addressLine(u.address) ? `Saved: ${addressLine(u.address)}` : 'Nothing saved yet. This is optional.'), where.el], 'Save address',
+    async () => { await api('/api/profile/address', { method: 'PATCH', body: where.get() }); await refreshMe(); }, { lock: true, editLabel: 'Edit address' });
+}
+
 function account() {
   if (!session.user) return go('#/login');
   const u = session.user;
@@ -531,6 +572,8 @@ function account() {
       h('p', { class: 'muted' }, u.email, u.verified ? ' (confirmed)' : ' (not confirmed)'),
       !u.verified && act('Email me the confirmation link', async () => { await api('/api/auth/resend', { method: 'POST' }); alert('Sent. Check your email.'); }),
       form(field('Name', 'name', { required: true, value: u.name }), 'Save name', async (f) => { await api('/api/profile', { method: 'PATCH', body: f }); await refreshMe(); drawNav(); }, { lock: true, editLabel: 'Edit name' })),
+    h('h2', {}, 'My address'),
+    h('div', { class: 'panel' }, addressPanel(u)),
     h('h2', {}, 'Change password'),
     h('div', { class: 'panel' }, form([field('Current password', 'current', { type: 'password', required: true, autocomplete: 'current-password' }),
       field('New password', 'next', { type: 'password', required: true, minlength: '10', autocomplete: 'new-password' })], 'Change password',
@@ -549,9 +592,11 @@ function login() {
 }
 const done = (message) => authPage('Almost there', h('p', {}, message), h('a', { class: 'button', href: '#/login' }, 'Sign in'));
 function register() {
+  const where = addressFields();
   authPage('Create account', form([field('Name', 'name', { required: true, autocomplete: 'name' }), emailField(),
-    field('Password', 'password', { type: 'password', required: true, minlength: '10', autocomplete: 'new-password', hint: 'At least 10 characters. A few unrelated words work well.' })],
-  'Create account', async (f) => done((await api('/api/auth/register', { method: 'POST', body: f })).message)));
+    field('Password', 'password', { type: 'password', required: true, minlength: '10', autocomplete: 'new-password', hint: 'At least 10 characters. A few unrelated words work well.' }),
+    h('details', { class: 'optional' }, h('summary', {}, 'Your address (optional)'), h('p', { class: 'muted' }, 'It fills in the delivery details when you order, and helps the map find you. You can change it later in your account.'), where.el)],
+  'Create account', async (f) => done((await api('/api/auth/register', { method: 'POST', body: { name: f.name, email: f.email, password: f.password, ...where.get() } })).message)));
 }
 function forgot() {
   const noAccount = h('p', {});
@@ -600,9 +645,9 @@ for (const link of document.querySelectorAll('a[href="#/"]')) {
   link.addEventListener('click', () => { if (location.hash === '#/') window.scrollTo(0, 0); });
 }
 
-config = await api('/api/config');
+earlyCategories = api('/api/categories').catch(() => null); // the home page needs these, so they are asked for while the rest loads
+config = await Promise.all([api('/api/config'), refreshMe()]).then(([c]) => c); // asked together, not one after the other
 footer(config);
-await refreshMe();
 window.addEventListener('hashchange', route);
 await route();
 startAssistant();

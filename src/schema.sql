@@ -332,6 +332,18 @@ BEGIN
     ALTER TABLE users ADD COLUMN contact_phone text;
   END IF;
 END $$;
+-- A customer's optional saved address (values only), used to fill in the delivery details at checkout.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                  WHERE table_schema = current_schema() AND table_name = 'users' AND column_name = 'addr_country') THEN
+    ALTER TABLE users ADD COLUMN addr_country text NOT NULL DEFAULT '';
+    ALTER TABLE users ADD COLUMN addr_county text NOT NULL DEFAULT '';
+    ALTER TABLE users ADD COLUMN addr_town text NOT NULL DEFAULT '';
+    ALTER TABLE users ADD COLUMN addr_street text NOT NULL DEFAULT '';
+    ALTER TABLE users ADD COLUMN addr_house text NOT NULL DEFAULT '';
+  END IF;
+END $$;
 -- Reviews: one per delivered order. rating has one decimal (4.8), from 0.5 to 5.
 -- An admin can hide the stars on a product (hide_rating).
 CREATE TABLE IF NOT EXISTS reviews (

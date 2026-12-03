@@ -303,6 +303,41 @@ export function mapBox(lat, lon, others = []) {
   return h('div', { class: 'loc-box' }, h('iframe', { title: 'Map', loading: 'lazy', sandbox: 'allow-scripts allow-same-origin',
     src: `https://www.openstreetmap.org/export/embed.html?bbox=${encodeURIComponent(area)}&layer=mapnik&marker=${Number(lat)}%2C${Number(lon)}` }));
 }
+// An interactive map for choosing an exact spot: tap the map or drag the pin. The map library is loaded only when a map is needed.
+let leafletReady = null;
+function loadLeaflet() {
+  leafletReady ||= new Promise((ok, no) => {
+    document.head.append(h('link', { rel: 'stylesheet', href: '/vendor/leaflet/leaflet.css' }));
+    document.head.append(h('script', { src: '/vendor/leaflet/leaflet.js',
+      onload: () => { window.L.Icon.Default.prototype.options.imagePath = '/vendor/leaflet/images/'; ok(window.L); },
+      onerror: () => { leafletReady = null; no(new Error('The map could not load')); } }));
+  });
+  return leafletReady;
+}
+const six = (n) => Number(n.toFixed(6));
+export function pickMap(lat, lon, { zoom = 16, onPick = () => {} } = {}) {
+  const mapEl = h('div', { class: 'pickmap', role: 'application', 'aria-label': 'Map. Tap it to choose the exact spot, or drag the pin.' });
+  const size = h('button', { type: 'button', class: 'ghost' }, 'Enlarge map');
+  const el = h('div', { class: 'loc-box pickbox' }, mapEl, h('div', { class: 'row actions' }, size));
+  let map = null, marker = null, big = false;
+  size.onclick = () => {
+    big = !big; el.classList.toggle('enlarged', big); size.textContent = big ? 'Shrink map' : 'Enlarge map';
+    map?.invalidateSize(); if (map) map.scrollWheelZoom[big ? 'enable' : 'disable']();
+  };
+  loadLeaflet().then((L) => {
+    map = L.map(mapEl, { scrollWheelZoom: false }).setView([lat, lon], zoom);
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '© OpenStreetMap' }).addTo(map);
+    marker = L.marker([lat, lon], { draggable: true }).addTo(map);
+    const picked = (ll) => { marker.setLatLng(ll); onPick(six(ll.lat), six(ll.lng), map.getZoom()); };
+    map.on('click', (e) => picked(e.latlng));
+    marker.on('dragend', () => picked(marker.getLatLng()));
+  }).catch(() => { el.replaceChildren(mapBox(lat, lon)); });
+  return {
+    el,
+    enlarge: () => { if (!big) size.click(); },
+    move: (la, lo, z) => { if (map) { map.setView([la, lo], z || map.getZoom()); marker.setLatLng([la, lo]); } },
+  };
+}
 // The digits of a code in rounded squares.
 export const codeDigits = (code) => h('div', { class: 'code-digits', 'aria-label': `Code ${code.split('').join(' ')}` }, [...code].map((d) => h('span', { class: 'square' }, d)));
 

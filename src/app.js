@@ -21,7 +21,12 @@ export function createApp() {
   app.use(accessLog(), securityHeaders);
   app.use(compression({ filter: (req, res) => !String(res.getHeader('content-type')).startsWith('text/event-stream') && compression.filter(req, res) }));
   app.get('/health', async (req, res) => { await one('SELECT 1'); res.json({ ok: true }); });
-  app.use(express.static(fileURLToPath(new URL('../public', import.meta.url)), { maxAge: config.production ? '5m' : 0 }));
+  // Pages and scripts are rechecked every 5 minutes (they have no version in their name). Libraries, place lists and pictures
+  // never change under the same name, so browsers keep them for a week.
+  app.use(express.static(fileURLToPath(new URL('../public', import.meta.url)), {
+    maxAge: config.production ? '5m' : 0,
+    setHeaders: (res, file) => { if (config.production && /[\\/](vendor|data|img)[\\/]/.test(file)) res.setHeader('Cache-Control', 'public, max-age=604800'); },
+  }));
 
   app.use(express.json({ limit: '32kb' }));
   app.use(mpesaCallback); // Safaricom is not a browser, so it comes before the browser-origin check

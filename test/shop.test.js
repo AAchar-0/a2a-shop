@@ -134,7 +134,7 @@ test('cookies are protected; forged cross-site requests and a client cookie on a
   assert.equal((await ann.post('/api/chat', '{"body":')).status, 400);
 });
 
-test('items: description compulsory, stale edits refused, at most 10 photos, fake pictures refused', async () => {
+test('items: description compulsory, stale edits refused, at most 15 photos, fake pictures refused', async () => {
   const bad = await admin.post('/api/admin/items', { categoryId: 1, title: 'No words', description: '', price: 10, stock: 1, status: 'published' });
   assert.equal(bad.status, 400);
   itemId = await newItem();
@@ -142,11 +142,14 @@ test('items: description compulsory, stale edits refused, at most 10 photos, fak
   assert.equal((await admin.put(`/api/admin/items/${itemId}`, edit)).status, 200);
   assert.equal((await owner.put(`/api/admin/items/${itemId}`, edit)).status, 409);
   assert.equal((await admin.req('POST', `/api/admin/items/${itemId}/images`, { file: Buffer.from('<svg onload=alert(1)>') })).status, 400);
-  const uploads = await Promise.all(Array.from({ length: 12 }, () => admin.req('POST', `/api/admin/items/${itemId}/images`, { file: picture })));
-  assert.equal(uploads.filter((u) => u.status === 201).length, 9);
-  assert.equal(uploads.filter((u) => u.status === 409).length, 3);
+  const uploads = [];
+  for (let round = 0; round < 3; round++) { // a few at a time: the server limits how many pictures it processes at once
+    uploads.push(...await Promise.all(Array.from({ length: 6 }, () => admin.req('POST', `/api/admin/items/${itemId}/images`, { file: picture }))));
+  }
+  assert.equal(uploads.filter((u) => u.status === 201).length, 14);
+  assert.equal(uploads.filter((u) => u.status === 409).length, 4);
   imageId = (await ann.get(`/api/items/${itemId}`)).data.images.length;
-  assert.equal(imageId, 10);
+  assert.equal(imageId, 15);
   imageId = (await one('SELECT min(id) AS id FROM item_images')).id;
 });
 
@@ -1031,6 +1034,20 @@ test('item deals: a supervisor lowers a price by percent or money, customers pay
   assert.deepEqual([money.sale, money.saleLabel], [1000, 'KES 200 off']);
   await app.db.query(`UPDATE item_deals SET active = false WHERE item_id = $1`, [item]);
   assert.equal((await buyer.get(`/api/items/${item}`)).data.sale, null, 'switched off');
+});
+
+test('address: saved values come back with the user, long or odd values are refused, the place lookup validates', async () => {
+  const ann = await signUp('addie');
+  const body = { country: 'Kenya', county: 'Nairobi', town: 'Kawangware', street: 'Mayers', house: 'B3, next to a petrol station' };
+  assert.equal((await ann.patch('/api/profile/address', body)).status, 204);
+  assert.deepEqual((await ann.get('/api/me')).data.user.address, body);
+  assert.equal((await ann.patch('/api/profile/address', { ...body, town: 'x'.repeat(81) })).status, 400);
+  assert.equal((await ann.patch('/api/profile/address', { ...body, street: 'bad\u0000street' })).status, 400);
+  assert.equal((await ann.patch('/api/profile/address', {})).status, 204, 'everything is optional');
+  assert.equal((await ann.get('/api/me')).data.user.address.town, '');
+  assert.equal((await ann.get('/api/place?lat=999&lon=1')).status, 400);
+  assert.equal((await ann.get('/api/place?q=ab')).status, 400);
+  assert.equal((await owner.patch('/api/profile/address', body)).status, 401, 'staff have no customer address');
 });
 
 test('item deals: items admins can look but only supervisors and the main admin can make, change or delete', async () => {

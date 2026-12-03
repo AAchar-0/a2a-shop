@@ -39,17 +39,18 @@ const placeCache = new Map();
 // A place the customer typed: where it is on the map, so they get the same preview as with their live location.
 const searchCache = new Map();
 async function findTyped(req, res) {
-  const text = v.str(req.query.q, 'Place', { min: 3, max: 200 });
-  const key = text.toLowerCase();
+  const text = v.str(req.query.q, 'Place', { min: 3, max: 300 });
+  const cc = /^[a-z]{2}$/i.test(req.query.cc || '') ? req.query.cc.toLowerCase() : 'ke';
+  const key = `${cc}:${text.toLowerCase()}`;
   if (searchCache.has(key)) return res.json(searchCache.get(key));
   let found = { found: false };
   if (process.env.NODE_ENV !== 'test') {
     try {
       await hit('place-global', 50, 60);
-      const r = await fetch(`https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&countrycodes=ke&q=${encodeURIComponent(text)}`,
+      const r = await fetch(`https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&addressdetails=1&countrycodes=${cc}&q=${encodeURIComponent(text)}`,
         { headers: { 'user-agent': `A2AShop/1.0 (${config.publicUrl})`, 'accept-language': 'en' }, signal: AbortSignal.timeout(4000) });
       const [hit1] = r.ok ? await r.json() : [];
-      if (hit1) found = { found: true, lat: Number(Number(hit1.lat).toFixed(6)), lon: Number(Number(hit1.lon).toFixed(6)), name: String(hit1.display_name || '').split(',').slice(0, 3).join(',').slice(0, 120) };
+      if (hit1) found = { found: true, lat: Number(Number(hit1.lat).toFixed(6)), lon: Number(Number(hit1.lon).toFixed(6)), name: String(hit1.display_name || '').split(',').slice(0, 3).join(',').slice(0, 120), specific: Number(hit1.place_rank) >= 28 };
     } catch { /* not found: the customer can still use the written details */ }
   }
   if (searchCache.size > 500) searchCache.clear();
@@ -61,8 +62,8 @@ delivery.get('/api/place', client, limit('place', 20, 60), async (req, res) => {
   const lat = Number(req.query.lat), lon = Number(req.query.lon);
   if (!(Math.abs(lat) <= 90) || !(Math.abs(lon) <= 180)) throw new v.HttpError(400, 'That location is not valid');
   const key = `${lat.toFixed(4)},${lon.toFixed(4)}`;
-  if (placeCache.has(key)) return res.json({ name: placeCache.get(key) });
-  let name = null;
+  if (placeCache.has(key)) return res.json(placeCache.get(key));
+  let name = null, specific = false;
   if (process.env.NODE_ENV !== 'test') {
     try {
       await hit('place-global', 50, 60); // stays under the free service's fair-use limit
@@ -71,14 +72,15 @@ delivery.get('/api/place', client, limit('place', 20, 60), async (req, res) => {
       if (r.ok) {
         const j = await r.json();
         const a = j.address || {};
-        const parts = [a.road || a.neighbourhood || j.name, a.suburb || a.city_district, a.city || a.town || a.village || a.county].filter(Boolean);
+        specific = Number(j.place_rank) >= 28;
+        const parts = [a.house_number && a.road ? `${a.house_number} ${a.road}` : a.road || a.neighbourhood || j.name, a.suburb || a.city_district, a.city || a.town || a.village || a.county].filter(Boolean);
         name = [...new Set(parts)].join(', ').slice(0, 120) || null;
       }
     } catch { /* no name; the map still works */ }
   }
   if (placeCache.size > 500) placeCache.clear();
-  if (name) placeCache.set(key, name);
-  res.json({ name });
+  if (name) placeCache.set(key, { name, specific });
+  res.json({ name, specific });
 });
 
 // ---------- the customer: tracking and chat ----------

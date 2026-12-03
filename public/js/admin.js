@@ -34,6 +34,28 @@ async function drawNotes() {
     h('div', { class: 'row' }, h('a', { class: 'button ghost', href: `#/chat/${n.clientId}` }, 'Open chat'),
       act('Got it', async () => { await api(`/api/admin/notes/${n.id}/read`, { method: 'POST' }); await drawNotes(); })))));
 }
+// A notice at the top of the home screen that tells an admin what they were given to do. It stays closed until they open it.
+const DUTIES = [
+  ['items', 'Items', 'Add and edit items and their photos, set prices and publish them.', () => can('items') && !isCourier() && !isSupervisor()],
+  ['chats', 'Chats', 'Answer customers\' chat messages when it is your turn.', () => can('chats') && !isCourier() && !isSupervisor()],
+  ['orders', 'Orders', 'Check paid orders, mark them ready and hand them to a deliverer, and make sure payments came in.', () => can('delivery', 'payments') && !isCourier() && !isSupervisor()],
+  ['deliveries', 'Deliveries', 'Turn on your live location, pick up orders and deliver them. The customer gives you a code when they get the order.', () => isCourier()],
+  ['tracking', 'Tracking', 'Follow orders and deliverers live and step in where an order is stuck.', () => isSupervisor()],
+  ['deals', 'Deals', 'Lower the price of an item by a percentage or an amount of money.', () => isSupervisor()],
+];
+let dutyOpen = false;
+const dutyNote = h('div', { class: 'duty-wrap' });
+view.before(dutyNote);
+function drawDuty(home) {
+  const mine = home && session.user && !isOwner() ? DUTIES.filter((d) => d[3]()) : [];
+  if (!mine.length) return dutyNote.replaceChildren();
+  const body = h('div', { hidden: !dutyOpen },
+    h('p', {}, session.user.roles.length ? 'The main admin gave you these responsibilities. In plain words:' : 'You have every role, so you can do all of these. In plain words:'),
+    h('ul', {}, ...mine.map(([route, name, text]) => h('li', {}, h('div', { class: 'grow' }, h('strong', {}, name), h('div', {}, text)), h('a', { class: 'button', href: `#/${route}` }, `Go to ${name}`)))));
+  const toggle = h('button', { type: 'button', 'aria-expanded': String(dutyOpen), class: 'second' }, dutyOpen ? 'Hide ▴' : 'View my responsibilities ▾');
+  toggle.onclick = () => { dutyOpen = !dutyOpen; body.hidden = !dutyOpen; toggle.setAttribute('aria-expanded', String(dutyOpen)); toggle.textContent = dutyOpen ? 'Hide ▴' : 'View my responsibilities ▾'; };
+  dutyNote.replaceChildren(h('section', { class: 'duty', 'aria-label': 'Your responsibilities' }, h('div', { class: 'row' }, h('strong', { class: 'grow' }, 'Your responsibilities'), toggle), body));
+}
 // A red mark for a chat that is waiting, naming whoever should answer it.
 const needsReply = (c) => c.needsReply && h('span', { class: 'tag urgent' }, `Needs reply: ${c.assignee || 'no admin online'}`);
 const show = (...els) => view.replaceChildren(...els.filter(Boolean));
@@ -228,7 +250,7 @@ async function item(arg) {
       if (!confirm('Remove this item?')) return;
       await api(`/api/admin/items/${arg}`, { method: 'DELETE' }); go('#/items');
     }, 'danger'))),
-    !isNew && h('div', {}, h('h2', {}, `Photos (${data.images.length} of 10)`), data.images.length < 10 && h('div', { class: 'panel' }, note, h('p', {}, picker), progress), h('p'), photos)));
+    !isNew && h('div', {}, h('h2', {}, `Photos (${data.images.length} of 15)`), data.images.length < 15 && h('div', { class: 'panel' }, note, h('p', {}, picker), progress), h('p'), photos)));
 }
 
 async function categories() {
@@ -665,7 +687,7 @@ async function route() {
   clearInterval(timer);
   const [, first, token] = location.hash.split('/');
   if (first === 'confirm') return confirmRequest(token);
-  if (!session.user) { banner.hidden = true; return signedOut(); }
+  if (!session.user) { banner.hidden = true; dutyNote.replaceChildren(); return signedOut(); }
   const [, asked, arg] = location.hash.split('/');
   // The main admin can change someone's mode at any time, so ask again on every page.
   const me = await api('/api/admin/me');
@@ -680,6 +702,7 @@ async function route() {
     : h('a', { href: `#/${r}`, 'aria-current': r === name && 'page' }, t))),
     h('button', { type: 'button', class: 'nav-act mobile-only danger-text', onclick: async () => { await api('/api/admin/auth/logout', { method: 'POST' }); await start(); } }, 'Sign out'));
   drawWho();
+  drawDuty(!asked);
   try { await (Object.hasOwn(routes, name) ? routes[name] : routes[links[0][0]])(arg); }
   catch (e) {
     if (e.status === 401) return start();

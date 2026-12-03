@@ -36,7 +36,20 @@ const SORTS = {
   dear: { order: 'i.price_kes DESC, i.id DESC', after: (a, b) => `(i.price_kes, i.id) < (${a}, ${b})`, key: (r) => `${r.price}_${r.id}` },
 };
 
-shop.get('/api/items', async (req, res) => {
+// The public list is the same for everyone, so a page asked for many times within 5 seconds is worked out once (and
+// requests that arrive while it is being worked out wait for that one answer). This keeps the database for real changes.
+const listCache = new Map();
+const LIST_KEEP_MS = process.env.NODE_ENV === 'test' ? 0 : 5000;
+const listOnce = (key, work) => {
+  const now = Date.now();
+  const kept = listCache.get(key);
+  if (kept && now - kept.at < LIST_KEEP_MS) return kept.answer;
+  if (listCache.size > 500) listCache.clear();
+  const answer = work().catch((e) => { listCache.delete(key); throw e; });
+  listCache.set(key, { at: now, answer });
+  return answer;
+};
+async function listItems(req) {
   const sort = SORTS[Object.hasOwn(SORTS, req.query.sort) ? req.query.sort : 'new']; // only fixed SQL pieces are used
   const params = [];
   const p = (value) => `$${params.push(value)}`;
@@ -61,11 +74,14 @@ shop.get('/api/items', async (req, res) => {
        FROM items i JOIN categories c ON c.id = i.category_id
       WHERE ${where.join(' AND ')} ORDER BY ${sort.order} LIMIT 25`, params);
   const page = rows.slice(0, 24);
-  res.set('Cache-Control', 'public, max-age=5');
-  res.json({
+  return {
     items: page.map((r) => ({ ...r, image: r.image && imageUrl(r.image, r.soldOut ? 'blur' : 'thumb') })),
     next: rows.length > 24 ? sort.key(page.at(-1)) : null,
-  });
+  };
+}
+shop.get('/api/items', async (req, res) => {
+  res.set('Cache-Control', 'public, max-age=5');
+  res.json(await listOnce(req.url, () => listItems(req)));
 });
 
 shop.get('/api/items/:id', async (req, res) => {

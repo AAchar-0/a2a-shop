@@ -42,7 +42,8 @@ export async function findSession(req, kind, { touch = true } = {}) {
   if (!token) return null;
   const row = await one(
     `SELECT s.token_hash, s.mfa_pending, s.last_seen < now() - interval '1 minute' AS stale,
-            u.id, u.kind, u.role, u.view_only, u.roles, u.name, u.email, u.totp_enabled, u.email_verified_at, (u.avatar IS NOT NULL) AS has_avatar
+            u.id, u.kind, u.role, u.view_only, u.roles, u.name, u.email, u.totp_enabled, u.email_verified_at, (u.avatar IS NOT NULL) AS has_avatar,
+            u.addr_country, u.addr_county, u.addr_town, u.addr_street, u.addr_house
        FROM sessions s JOIN users u ON u.id = s.user_id
       WHERE s.token_hash = $1 AND u.kind = $2 AND u.status = 'active'
         AND s.expires_at > now() AND s.last_seen > now() - make_interval(mins => $3)`,
@@ -105,6 +106,7 @@ export const needs = (...roles) => [staff, (req, res, next) => { checkRole(req.u
 export const publicUser = (u) => ({
   id: u.id, name: u.name, email: u.email, role: u.role, viewOnly: Boolean(u.view_only), roles: u.roles || [], hasAvatar: u.has_avatar,
   verified: Boolean(u.email_verified_at),
+  address: { country: u.addr_country || '', county: u.addr_county || '', town: u.addr_town || '', street: u.addr_street || '', house: u.addr_house || '' },
 });
 
 export const audit = (req, action, target = '', actorId = req.user?.id ?? null) =>

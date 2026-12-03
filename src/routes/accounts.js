@@ -38,14 +38,20 @@ async function throttleLogin(req, email) {
 }
 
 // ---------- clients ----------
+// The optional address: plain values only (they are shown to the customer and used to find the place on the map).
+const addressOf = (b) => ({
+  country: v.str(b.country, 'Country', { max: 80 }), county: v.str(b.county, 'County', { max: 80 }), town: v.str(b.town, 'Town', { max: 80 }),
+  street: v.str(b.street, 'Street', { max: 120 }), house: v.str(b.house, 'House or description', { max: 160 }),
+});
 accounts.post('/api/auth/register', limit('register', 30, 3600), async (req, res) => {
   const email = v.email(req.body.email);
   const name = v.str(req.body.name, 'Name', { min: 2, max: 60 });
   const hash = await hashPassword(v.newPassword(req.body.password, 10));
+  const ad = addressOf(req.body);
   const mayEmail = await mailBudget(email);
   const user = await one(
-    `INSERT INTO users (kind, role, email, name, password_hash) VALUES ('client','client',$1,$2,$3)
-     ON CONFLICT DO NOTHING RETURNING id`, [email, name, hash]);
+    `INSERT INTO users (kind, role, email, name, password_hash, addr_country, addr_county, addr_town, addr_street, addr_house) VALUES ('client','client',$1,$2,$3,$4,$5,$6,$7,$8)
+     ON CONFLICT DO NOTHING RETURNING id`, [email, name, hash, ad.country, ad.county, ad.town, ad.street, ad.house]);
   // Same answer either way, so nobody can find out which emails have accounts.
   if (user) { if (mayEmail) await sendMail(email, 'Confirm your A2A Shop email', `Welcome, ${name}.\nConfirm your email: ${await emailLink(user, 'verify', 24 * 60)}`); }
   else if (mayEmail) await sendMail(email, 'A2A Shop sign-up', `You already have an account. Reset your password here if you forgot it: ${config.publicUrl}/#/forgot`);
@@ -256,6 +262,12 @@ for (const [base, guard, minLength] of [['/api/profile', client, 10], ['/api/adm
     res.sendStatus(204);
   });
 }
+
+accounts.patch('/api/profile/address', client, async (req, res) => {
+  const ad = addressOf(req.body);
+  await query('UPDATE users SET addr_country = $2, addr_county = $3, addr_town = $4, addr_street = $5, addr_house = $6 WHERE id = $1', [req.user.id, ad.country, ad.county, ad.town, ad.street, ad.house]);
+  res.sendStatus(204);
+});
 
 // Profile pictures are private: you see your own, and shop staff and customers can see each other in chat.
 accounts.get('/media/avatar/:id', async (req, res) => {

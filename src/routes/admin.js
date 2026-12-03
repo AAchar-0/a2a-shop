@@ -15,7 +15,7 @@ import { assignWaiting } from '../delivery.js';
 
 export const admin = Router();
 const upload = express.raw({ type: ['image/jpeg', 'image/png', 'image/webp'], limit: '8mb' });
-const MAX_PHOTOS = 10;
+const MAX_PHOTOS = 15;
 const NO_PHOTO = 'Add at least one photo before publishing';
 const changed = () => new v.HttpError(409, 'Another admin changed this just now. Reload and try again.');
 const HELD = 'You cannot publish: you are on view only mode. Your changes are saved and can be published once the main admin gives you publishing mode.';
