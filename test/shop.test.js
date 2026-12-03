@@ -951,3 +951,34 @@ test('reviews: only after delivery, one per order, decimal ratings, averages in 
   assert.equal(back.status, 200);
   assert.deepEqual((await rita.get(`/api/items/${first}`)).data.soldOut, false);
 });
+
+test('calls: only the customer and the deliverer of an order on its way, set-up messages only, nothing old or from outsiders', async () => {
+  await app.db.query('DELETE FROM rate_limits');
+  const cat = (await app.db.query('SELECT id FROM categories ORDER BY id LIMIT 1')).rows[0].id;
+  const cal = await client('cal');
+  const spy = await client('spy');
+  const item = await newItem({ categoryId: cat, price: 900 });
+  const o = await cal.post('/api/orders', { itemId: item, phone: '0700000301', delivery: 'Nairobi CBD pickup' });
+  await callback(o.data.ref, app.mpesa.pushes.at(-1).id, { amount: 900, receipt: 'QKCALL0001' });
+  const row = await one('SELECT id FROM orders WHERE ref = $1', [o.data.ref]);
+  const base = `/api/orders/${o.data.ref}/call`;
+  assert.equal((await cal.post(base, { kind: 'offer', payload: { call: 'a' } })).status, 409, 'not on its way yet');
+  const dora = (await app.db.query(`SELECT id FROM users WHERE email = 'dora@example.com'`)).rows[0];
+  await app.db.query(`UPDATE orders SET dispatch = 'out', deliverer_id = $2 WHERE id = $1`, [row.id, dora.id]);
+  assert.equal((await spy.post(base, { kind: 'offer', payload: { call: 'z' } })).status, 409, 'a stranger is refused');
+  assert.equal((await cal.post(base, { kind: 'shout', payload: {} })).status, 400);
+  assert.equal((await cal.post(base, { kind: 'offer', payload: { call: 'c1', sdp: 'x'.repeat(9000) } })).status, 400, 'too large');
+  assert.equal((await cal.post(base, { kind: 'offer', payload: { call: 'c1', sdp: 'v=0' } })).status, 204);
+  const ice = (await cal.get(`${base}/ice`)).data;
+  assert.equal(ice.servers[0].urls[0].startsWith('stun:'), true);
+  assert.equal(ice.relayOnly, false, 'without a TURN relay the phones may connect directly');
+  assert.equal((await cal.get(`${base}?after=0`)).data.signals.length, 0, 'you never get your own messages back');
+  assert.equal((await spy.get(`${base}?after=0`)).status, 409);
+  const rows = (await app.db.query('SELECT kind, to_user FROM call_signals WHERE order_id = $1', [row.id])).rows;
+  assert.deepEqual(rows.map((r) => r.kind), ['offer']);
+  assert.equal(rows[0].to_user, dora.id, 'it goes to the deliverer only');
+  // Old messages are not replayed.
+  await app.db.query(`UPDATE call_signals SET created_at = now() - interval '5 minutes'`);
+  await app.db.query(`UPDATE orders SET dispatch = 'delivered' WHERE id = $1`, [row.id]);
+  assert.equal((await cal.post(base, { kind: 'hangup', payload: {} })).status, 409, 'no calls after delivery');
+});

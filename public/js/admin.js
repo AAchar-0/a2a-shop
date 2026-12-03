@@ -1,4 +1,5 @@
 // The admin side. The server checks every action; hiding a button here is only for convenience.
+import { callPanel } from './call.js';
 import { h, api, session, money, when, ago, toast, stars, form, field, act, avatar, footer, chatBox, codeField, foreign, SIGNS, ratesCredit, locationLinks, icon, tabbar, tabName, mapBox, codeDigits, navItem, profileIcon } from './lib.js';
 import { createBell } from './bell.js';
 
@@ -319,6 +320,7 @@ function askCustomerCode(o, done) {
 async function deliveries() {
   const box = h('div', {});
   const chats = new Map(); // order id -> refresh function, so live updates never wipe a message being typed
+  const calls = new Map(); // order id -> its call panel, kept so redrawing the page never cuts a call
   let seen = '';
   const jobCard = (o, mine) => {
     const details = h('div', {}, h('p', { class: 'muted' }, `Customer: ${o.customer} · from ${o.handler}`), h('p', { class: 'pre' }, o.delivery || 'No written details'),
@@ -335,6 +337,8 @@ async function deliveries() {
     if (o.dispatch === 'out') {
       const ui = chatBox(`/api/admin/courier/orders/${o.id}/chat`, false, session.user.id);
       chats.set(o.id, ui.refresh);
+      if (!calls.has(o.id)) calls.set(o.id, callPanel(`/api/admin/courier/orders/${o.id}/call`));
+      extra.push(calls.get(o.id));
       extra.push(h('details', { ontoggle: (e) => { if (e.target.open) ui.refresh(); } }, h('summary', {}, 'Chat with the customer'), ui.box,
         form([field('Message', 'body', { tag: 'textarea', required: true, maxlength: '500' })], 'Send', async (f, el) => {
           await api(`/api/admin/courier/orders/${o.id}/chat`, { method: 'POST', body: f }); el.reset(); await ui.refresh();

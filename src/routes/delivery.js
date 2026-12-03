@@ -163,6 +163,53 @@ delivery.post('/api/admin/courier/phone', ...courier, limit('courier-phone', 10,
   await query('UPDATE users SET contact_phone = $2 WHERE id = $1', [req.user.id, p]);
   res.sendStatus(204);
 });
+// ---------- in-shop voice call ----------
+// Only the customer and the deliverer of an order that is on its way can call each other, and only through the shop:
+// neither sees the other's phone number. The server passes the set-up messages along; the voice goes phone to phone.
+const KINDS = ['offer', 'answer', 'ice', 'hangup'];
+const callSides = async (where, params) => {
+  const o = await one(`SELECT id, ref, user_id AS "clientId", deliverer_id AS "delivererId" FROM orders WHERE ${where} AND dispatch = 'out'`, params);
+  if (!o) throw new v.HttpError(409, 'Calling works while your order is on its way.');
+  return o;
+};
+const callApi = (path, auth, find) => {
+  // GET .../ice: the servers the phones use to find each other.
+  delivery.get(`${path}/ice`, ...auth, async (req, res) => {
+    await find(req);
+    const { turnUrls, turnUser, turnPass } = config.call;
+    const servers = [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }];
+    if (turnUrls.length) servers.push({ urls: turnUrls, username: turnUser, credential: turnPass });
+    res.json({ servers, relayOnly: turnUrls.length > 0 }); // with a relay, the phones never see each other's internet address
+  });
+  // GET .../call?after=N: messages for me from the other side, from the last minute only.
+  delivery.get(path, ...auth, limit('call-poll', 200, 60), async (req, res) => {
+    const { me } = await find(req);
+    const after = Math.max(0, Number.parseInt(req.query.after, 10) || 0);
+    const rows = await many(`SELECT id, kind, payload FROM call_signals WHERE to_user = $1 AND id > $2 AND created_at > now() - interval '60 seconds' ORDER BY id LIMIT 50`, [me.id, after]);
+    res.set('Cache-Control', 'no-store');
+    res.json({ signals: rows.map((r) => ({ id: r.id, kind: r.kind, payload: JSON.parse(r.payload) })) });
+  });
+  delivery.post(path, ...auth, limit('call-send', 200, 60), async (req, res) => {
+    const { me, other, orderId, ref } = await find(req);
+    if (!KINDS.includes(req.body.kind)) throw new v.HttpError(400, 'Unknown call message');
+    const payload = JSON.stringify(req.body.payload && typeof req.body.payload === 'object' ? req.body.payload : {});
+    if (payload.length > 8000) throw new v.HttpError(400, 'That call message is too large');
+    await query('INSERT INTO call_signals (order_id, from_user, to_user, kind, payload) VALUES ($1, $2, $3, $4, $5)', [orderId, me.id, other, req.body.kind, payload]);
+    if (req.body.kind === 'offer' && ref) await notify({ query }, other, 'Your deliverer is calling', 'Open your order to answer the call.', `#/track/${ref}`);
+    if (Math.random() < 0.02) await query(`DELETE FROM call_signals WHERE created_at < now() - interval '10 minutes'`);
+    res.sendStatus(204);
+  });
+};
+callApi('/api/orders/:ref/call', [client], async (req) => {
+  const o = await callSides('ref = $1 AND user_id = $2', [String(req.params.ref), req.user.id]);
+  if (!o.delivererId) throw new v.HttpError(409, 'Calling works while your order is on its way.');
+  return { me: req.user, other: o.delivererId, orderId: o.id, ref: null }; // the deliverer is already on the page; only the customer needs a nudge
+});
+callApi('/api/admin/courier/orders/:id/call', courier, async (req) => {
+  const o = await callSides('id = $1 AND deliverer_id = $2', [v.id(req.params.id), req.user.id]);
+  return { me: req.user, other: o.clientId, orderId: o.id, ref: o.ref };
+});
+
 const jobOrder = async (userId, id) => {
   const o = await one(`SELECT id, ref, user_id AS "clientId", dispatch FROM orders WHERE id = $1 AND deliverer_id = $2`, [v.id(id), userId]);
   if (!o) throw new v.HttpError(404, 'Order not found');

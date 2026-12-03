@@ -51,6 +51,9 @@ export const config = {
     baseUrl: (env.AI_BASE_URL || 'https://api.groq.com/openai/v1').replace(/\/+$/, ''),
     dailyLimit: int(env.AI_DAILY_LIMIT, 300),
   },
+  // Optional relay (TURN) server for in-shop calls. Without one, calls use free STUN servers and some phone networks cannot connect.
+  // TURN_URL may hold several addresses separated by commas, for example turn:turn.example.com:3478,turns:turn.example.com:5349
+  call: { turnUrls: (env.TURN_URL || '').split(',').map((s) => s.trim()).filter(Boolean), turnUser: env.TURN_USER || '', turnPass: env.TURN_PASS || '' },
   mail: { brevoKey: env.BREVO_API_KEY || '', from: env.MAIL_FROM || '' },
   mpesa: {
     env: mpesaEnv,

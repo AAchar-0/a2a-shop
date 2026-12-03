@@ -1,4 +1,5 @@
 // The customer side. The part of the address after "#" chooses the page.
+import { callPanel } from './call.js';
 import { h, api, session, money, when, ago, codeDigits, stars, starInput, toast, form, field, act, avatar, footer, chatBox, codeField, foreign, SIGNS, ratesCredit, locationLinks, icon, tabbar, tabName, mapBox, navItem, profileIcon } from './lib.js';
 import { createBell } from './bell.js';
 import { priceWith } from './offers.js';
@@ -407,6 +408,7 @@ async function track(ref) {
   const talk = h('div', {});
   const rate = h('div', {});
   let rated = false;
+  let callUi = null;
   show(h('div', { class: 'panel narrow' }, h('h1', {}, 'Track order'), steps, where, talk, rate));
   let chatUi = null;
   const draw = async () => {
@@ -426,6 +428,8 @@ async function track(ref) {
         mapBox(t.courier.lat, t.courier.lon, t.destination ? [t.destination] : [])] : h('p', { class: 'muted' }, 'Waiting for your deliverer\'s location.')),
       !['out', 'delivered'].includes(t.dispatch) && h('p', {}, 'You will be notified when your order leaves the store. ', h('a', { href: '#/chat' }, 'Chat with the shop')),
     ].flat().filter(Boolean));
+    if (t.dispatch === 'out' && t.delivererPhone !== undefined && !callUi) { callUi = callPanel(`/api/orders/${encodeURIComponent(ref)}/call`); where.before(callUi); }
+    if (t.dispatch !== 'out' && callUi) { callUi.remove(); callUi = null; }
     if (t.dispatch === 'delivered' && !rated) { rated = true; const p = await reviewPanel(ref); if (p) rate.replaceChildren(p); }
     if (t.canChat && !chatUi) {
       chatUi = chatBox(`/api/orders/${encodeURIComponent(ref)}/chat`, false, session.user.id);

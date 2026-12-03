@@ -352,4 +352,16 @@ BEGIN
   END IF;
 END $$;
 CREATE INDEX IF NOT EXISTS items_product ON items (category_id, lower(title));
+-- Voice calls between a customer and the deliverer carrying their order. These rows are only the set-up messages
+-- (WebRTC offer, answer and network candidates). The voice itself never passes through the server. Old rows are swept.
+CREATE TABLE IF NOT EXISTS call_signals (
+  id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  order_id   bigint NOT NULL REFERENCES orders ON DELETE CASCADE,
+  from_user  bigint NOT NULL REFERENCES users ON DELETE CASCADE,
+  to_user    bigint NOT NULL REFERENCES users ON DELETE CASCADE,
+  kind       text NOT NULL CHECK (kind IN ('offer', 'answer', 'ice', 'hangup')),
+  payload    text NOT NULL CHECK (length(payload) <= 8000),
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS call_signals_to ON call_signals (to_user, id);
 CREATE INDEX IF NOT EXISTS orders_offer ON orders (user_id, offer_id) WHERE offer_id IS NOT NULL;
