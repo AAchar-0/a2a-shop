@@ -1,5 +1,5 @@
 // The customer side. The part of the address after "#" chooses the page.
-import { h, api, session, money, when, ago, codeDigits, form, field, act, avatar, footer, chatBox, codeField, foreign, SIGNS, ratesCredit, locationLinks, icon, tabbar, tabName, mapBox, navItem, profileIcon } from './lib.js';
+import { h, api, session, money, when, ago, codeDigits, stars, starInput, toast, form, field, act, avatar, footer, chatBox, codeField, foreign, SIGNS, ratesCredit, locationLinks, icon, tabbar, tabName, mapBox, navItem, profileIcon } from './lib.js';
 import { createBell } from './bell.js';
 import { priceWith } from './offers.js';
 import { startAssistant } from './assistant.js';
@@ -73,7 +73,7 @@ async function drawNav() {
 const priceText = (i) => { const d = dealOf(i); return d.percent ? [h('s', { class: 'was', 'aria-label': 'Normal price' }, money(i.price)), ' ', money(d.price), h('span', { class: 'tag offer' }, `-${d.percent}%`)] : money(i.price); };
 const card = (i) => h('a', { class: 'card', href: `#/item/${i.id}` },
   h('div', { class: `photo ${i.soldOut ? 'sold' : ''}` }, i.image && h('img', { src: i.image, alt: i.title, loading: 'lazy', decoding: 'async' })),
-  h('div', { class: 'body' }, h('div', {}, i.title), h('div', { class: 'price' }, priceText(i)), h('div', { class: 'muted' }, i.category)));
+  h('div', { class: 'body' }, h('div', {}, i.title), h('div', { class: 'price' }, priceText(i)), i.rating !== null && i.ratings > 0 && stars(i.rating), h('div', { class: 'muted' }, i.category)));
 
 async function home() {
   const mine = page;
@@ -140,6 +140,32 @@ function priceBlock(data, rates, deal) {
   return h('div', {}, h('div', { class: 'row' }, shown, buttons), deal.percent > 0 && h('p', { class: 'safety' }, `Your offer: ${deal.percent}% off. ${offerLeft(deal)} discounted ${offerLeft(deal) === 1 ? 'order' : 'orders'} left, including this one.`), note);
 }
 
+// The reviews other customers wrote for this product, shown under the item.
+async function reviewsBox(id) {
+  const r = await api(`/api/items/${id}/reviews`).catch(() => null);
+  if (!r || !r.items.length) return null;
+  return h('section', { class: 'panel' }, h('h2', {}, 'Reviews'),
+    ...r.items.map((x) => h('div', { class: 'review' }, h('div', { class: 'row' }, h('strong', {}, x.name), x.rating !== null && stars(x.rating), h('span', { class: 'muted' }, when(x.createdAt))),
+      x.body && h('p', { class: 'pre' }, x.body))));
+}
+
+// After delivery the customer can rate the product. Sliding the stars gives a decimal; a tap fills a whole star.
+async function reviewPanel(ref) {
+  const r = await api(`/api/orders/${encodeURIComponent(ref)}/review`).catch(() => null);
+  if (!r || !r.eligible) return null;
+  if (r.review) return h('div', { class: 'panel' }, h('h2', {}, 'Your review'), stars(r.review.rating), r.review.body && h('p', { class: 'pre' }, r.review.body));
+  const pick = starInput(0);
+  const box = h('div', { class: 'panel' });
+  const body = form([h('label', {}, `How was "${r.title}"?`), pick.el, field('Your review (optional)', 'body', { tag: 'textarea', maxlength: '1000' })], 'Send review', async (f) => {
+    if (!pick.get()) throw new Error('Slide or tap the stars to rate it');
+    await api(`/api/orders/${encodeURIComponent(ref)}/review`, { method: 'POST', body: { rating: pick.get(), body: f.body } });
+    toast('Thank you for your review');
+    box.replaceChildren(h('h2', {}, 'Your review'), stars(pick.get()), f.body && h('p', { class: 'pre' }, f.body));
+  });
+  box.append(h('h2', {}, 'Rate this product'), body);
+  return box;
+}
+
 async function item(id) {
   const data = await api(`/api/items/${id}`);
   const deal = dealOf(data);
@@ -197,9 +223,12 @@ async function item(id) {
   show(h('div', { class: 'two' },
     h('div', {}, h('div', { class: `photo big ${data.soldOut ? 'sold' : ''}` }, data.images.length > 0 && main), thumbs, caption),
     h('div', {}, h('p', { class: 'muted' }, data.category), h('h1', {}, data.title), priceBlock(data, rates, deal),
+      data.rating !== null && data.ratings > 0 && h('p', {}, stars(data.rating), ` (${data.ratings} review${data.ratings === 1 ? '' : 's'})`),
       h('p', { class: 'pre' }, data.description), linkButton(data.action), h('div', { class: 'panel' }, action),
       session.user && !data.soldOut && h('p', {}, act('Ask about this item', () => { aboutItem = data; go('#/chat'); })))));
   pick(0);
+  const reviews = await reviewsBox(id); // what other customers said about this product
+  if (reviews) view.append(h('div', { class: 'narrow' }, reviews));
 }
 
 // The last look before paying for something that will be delivered: the details, and where the phone says
@@ -360,6 +389,7 @@ async function order(ref, extra) {
         : o.status === 'paid' ? (o.mode === 'online' ? 'Thank you. We will send it to you in chat.' : 'Thank you. We will arrange delivery with you in chat.')
           : o.status === 'failed' ? 'The payment did not go through. If money left your M-Pesa account, please message us in chat.' : 'An admin will message you in chat.'),
       h('div', { class: 'row' }, h('a', { class: 'button', href: '#/chat' }, 'Open chat'), group ? h('a', { class: 'button ghost', href: '#/orders' }, 'My orders') : h('a', { class: 'button ghost', href: `#/item/${o.itemId}` }, 'Back to item'))].filter(Boolean));
+    if (o.fulfilledAt && !group && !box.querySelector('.panel')) { const p = await reviewPanel(ref); if (p) box.append(p); }
     if (o.status !== 'pending' || tries > 100) return;
     await new Promise((r) => setTimeout(r, 3000));
   }
@@ -375,7 +405,9 @@ async function track(ref) {
   const steps = h('ol', { class: 'steps' });
   const where = h('div', {});
   const talk = h('div', {});
-  show(h('div', { class: 'panel narrow' }, h('h1', {}, 'Track order'), steps, where, talk));
+  const rate = h('div', {});
+  let rated = false;
+  show(h('div', { class: 'panel narrow' }, h('h1', {}, 'Track order'), steps, where, talk, rate));
   let chatUi = null;
   const draw = async () => {
     const t = await api(`/api/orders/${encodeURIComponent(ref)}/track`);
@@ -394,6 +426,7 @@ async function track(ref) {
         mapBox(t.courier.lat, t.courier.lon, t.destination ? [t.destination] : [])] : h('p', { class: 'muted' }, 'Waiting for your deliverer\'s location.')),
       !['out', 'delivered'].includes(t.dispatch) && h('p', {}, 'You will be notified when your order leaves the store. ', h('a', { href: '#/chat' }, 'Chat with the shop')),
     ].flat().filter(Boolean));
+    if (t.dispatch === 'delivered' && !rated) { rated = true; const p = await reviewPanel(ref); if (p) rate.replaceChildren(p); }
     if (t.canChat && !chatUi) {
       chatUi = chatBox(`/api/orders/${encodeURIComponent(ref)}/chat`, false, session.user.id);
       const send = form([field('Message to your deliverer', 'body', { tag: 'textarea', required: true, maxlength: '500' })], 'Send', async (f, el) => {

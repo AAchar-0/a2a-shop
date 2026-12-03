@@ -77,15 +77,25 @@ admin.get('/api/admin/items', needs('items'), async (req, res) => {
   const before = req.query.before ? v.id(req.query.before) : Number.MAX_SAFE_INTEGER;
   const q = v.str(req.query.q, 'Search', { max: 80 });
   res.json(await many(
-    `SELECT i.id, i.title, i.price_kes AS price, i.price_currency AS currency, i.price_amount::float AS amount, i.stock, i.reserved, i.status, c.name AS category, (i.pending IS NOT NULL) AS waiting, i.delivery_mode AS "deliveryMode",
+    `SELECT i.id, i.title, i.price_kes AS price, i.price_currency AS currency, i.price_amount::float AS amount, i.stock, i.reserved, i.status, i.hide_rating AS "hideRating",
+            (SELECT round(avg(rating), 1)::float FROM reviews WHERE item_id = i.id) AS rating, (SELECT count(*)::int FROM reviews WHERE item_id = i.id) AS ratings, c.name AS category, (i.pending IS NOT NULL) AS waiting, i.delivery_mode AS "deliveryMode",
             (SELECT count(*)::int FROM item_images WHERE item_id = i.id) AS photos
        FROM items i JOIN categories c ON c.id = i.category_id
       WHERE i.id < $1 AND ($2 = '' OR position(lower($2) in lower(i.title)) > 0) ORDER BY i.id DESC LIMIT 50`, [before, q]));
 });
+// Show or hide the star rating of one product in the shop.
+admin.post('/api/admin/items/:id/rating', needs('items'), async (req, res) => {
+  if (req.user.view_only) throw new v.HttpError(403, HELD);
+  const itemId = v.id(req.params.id);
+  if (!(await query('UPDATE items SET hide_rating = $2 WHERE id = $1', [itemId, req.body.hidden === true])).rowCount) throw new v.HttpError(404, 'Item not found');
+  await audit(req, req.body.hidden === true ? 'item.rating.hidden' : 'item.rating.shown', String(itemId));
+  res.sendStatus(204);
+});
 admin.get('/api/admin/items/:id', needs('items'), async (req, res) => {
   const itemId = v.id(req.params.id);
-  const item = await one(`SELECT id, category_id AS "categoryId", title, description, keywords, action_label AS "actionLabel", action_url AS "actionUrl", price_kes AS price, price_currency AS currency, price_amount::float AS amount, stock, reserved, status, version, pending, delivery_mode AS "deliveryMode" FROM items WHERE id = $1`, [itemId]);
+  const item = await one(`SELECT id, category_id AS "categoryId", title, description, keywords, action_label AS "actionLabel", action_url AS "actionUrl", price_kes AS price, price_currency AS currency, price_amount::float AS amount, stock, reserved, status, hide_rating AS "hideRating", version, pending, delivery_mode AS "deliveryMode" FROM items WHERE id = $1`, [itemId]);
   if (!item) throw new v.HttpError(404, 'Item not found');
+  Object.assign(item, await one('SELECT round(avg(rating), 1)::float AS rating, count(*)::int AS ratings FROM reviews WHERE item_id = $1', [itemId]));
   const images = await many('SELECT id, description FROM item_images WHERE item_id = $1 ORDER BY id', [itemId]);
   // Saved but unpublished changes are shown in the form. A quantity saved earlier is ignored if the real
   // quantity has changed since (for example by a sale), so it can never put a sold item back by accident.

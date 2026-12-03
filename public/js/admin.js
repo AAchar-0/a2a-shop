@@ -1,5 +1,5 @@
 // The admin side. The server checks every action; hiding a button here is only for convenience.
-import { h, api, session, money, when, ago, form, field, act, avatar, footer, chatBox, codeField, foreign, SIGNS, ratesCredit, locationLinks, icon, tabbar, tabName, mapBox, codeDigits, navItem, profileIcon } from './lib.js';
+import { h, api, session, money, when, ago, toast, stars, form, field, act, avatar, footer, chatBox, codeField, foreign, SIGNS, ratesCredit, locationLinks, icon, tabbar, tabName, mapBox, codeDigits, navItem, profileIcon } from './lib.js';
 import { createBell } from './bell.js';
 
 const view = document.getElementById('view');
@@ -130,7 +130,7 @@ async function items() {
       h('a', { class: 'grow', href: `#/item/${i.id}` }, i.title), h('a', { class: 'button ghost', href: `#/item/${i.id}` }, 'Edit'),
       !i.photos && h('span', { class: 'tag urgent' }, 'needs a photo'), i.deliveryMode === 'online' && h('span', { class: 'tag' }, 'online'),
       h('span', {}, `${money(i.price)}${i.currency === 'KES' ? '' : ` (set as ${foreign(i.amount, i.currency)})`} · ${i.category} · qty ${i.stock}${i.reserved ? ` (${i.reserved} being paid)` : ''} · ${i.photos} photo${i.photos === 1 ? '' : 's'}`),
-      h('span', { class: `tag ${i.status}` }, i.status), i.waiting && h('span', { class: 'tag' }, 'changes waiting'))));
+      h('span', { class: `tag ${i.status}` }, i.status), i.stock === 0 && h('span', { class: 'tag urgent' }, 'sold out: add quantity and publish'), i.ratings > 0 && h('span', {}, stars(i.rating), ` (${i.ratings})${i.hideRating ? ' hidden in shop' : ''}`), i.waiting && h('span', { class: 'tag' }, 'changes waiting'))));
     more.replaceChildren(rows.length === 50 ? act('Show more', () => load(rows.at(-1).id)) : '');
   }
   show(h('h1', {}, 'Items'), h('div', { class: 'row' }, h('input', { class: 'grow', type: 'search', placeholder: 'Search titles', 'aria-label': 'Search titles',
@@ -177,13 +177,15 @@ async function item(arg) {
         for (const file of [...first.files].slice(0, 10)) await api(`/api/admin/items/${created.id}/images`, { method: 'POST', file });
         if (!session.user.viewOnly && wanted === 'published') {
           await api(`/api/admin/items/${created.id}`, { method: 'PUT', body: { ...body, status: wanted, version: created.version } });
-        }
+          toast('Published successfully');
+        } else if (!created.held) toast('Saved successfully');
         if (created.held) alert(created.held);
       } catch (err) { alert(`The item was saved as a draft, but: ${err.message}`); }
       return go(`#/item/${created.id}`);
     }
     const r = await api(`/api/admin/items/${arg}`, { method: 'PUT', body });
     if (r.held) alert(r.held);
+    else toast(body.status === 'published' && r.status === 'published' ? 'Published successfully' : 'Saved successfully');
     go(`#/item/${arg}`);
   });
 
@@ -212,7 +214,13 @@ async function item(arg) {
     !session.user.viewOnly && ['Press Save changes to apply them, or ', act('Discard them', async () => {
       await api(`/api/admin/items/${arg}/pending`, { method: 'DELETE' }); await route();
     })]);
-  show(h('h1', {}, isNew ? 'New item' : 'Edit item'), notice, h('div', { class: 'two' },
+  const soldNote = !isNew && data.stock === 0 && h('div', { class: 'safety' }, 'This item is sold out. To sell it again, add the new quantity, choose Published and press Save changes.');
+  const ratingNote = !isNew && data.ratings > 0 && h('p', { class: 'row' }, stars(data.rating), h('span', { class: 'muted' }, `${data.ratings} review${data.ratings === 1 ? '' : 's'}${data.hideRating ? ', hidden in the shop' : ''}`),
+    act(data.hideRating ? 'Show the rating in the shop' : 'Hide the rating in the shop', async () => {
+      await api(`/api/admin/items/${arg}/rating`, { method: 'POST', body: { hidden: !data.hideRating } });
+      toast(data.hideRating ? 'Rating is now shown' : 'Rating is now hidden'); await route();
+    }, 'second'));
+  show(h('h1', {}, isNew ? 'New item' : 'Edit item'), notice, soldNote, ratingNote, h('div', { class: 'two' },
     h('div', { class: 'panel' }, details, !isNew && h('p', {}, act('Remove item from shop', async () => {
       if (!confirm('Remove this item?')) return;
       await api(`/api/admin/items/${arg}`, { method: 'DELETE' }); go('#/items');
@@ -576,7 +584,7 @@ async function performance() {
       h('p', { class: 'muted' }, data.published ? `Published ${when(data.published.publishedAt)}, covering ${period(data.published.days)}. Each admin sees only their own figures, on their Profile page.` : 'Not published: only you can see this.'),
       h('div', { class: 'row' }, act('Publish these figures', async () => {
         if (!confirm('Show each admin their own figures for this period?')) return;
-        await api('/api/admin/performance', { method: 'POST', body: { days: periodChosen } }); await draw();
+        await api('/api/admin/performance', { method: 'POST', body: { days: periodChosen } }); toast('Published successfully'); await draw();
       }, ''), data.published && act('Unpublish', async () => { await api('/api/admin/performance', { method: 'DELETE' }); await draw(); })),
       h('p'),
       data.admins.length > 1 && h('p', { class: 'muted' }, 'Ranked from best to worst performing admin for this period.'),

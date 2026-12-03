@@ -332,4 +332,24 @@ BEGIN
     ALTER TABLE users ADD COLUMN contact_phone text;
   END IF;
 END $$;
+-- Reviews: one per delivered order. rating has one decimal (4.8), from 0.5 to 5.
+-- An admin can hide the stars on a product (hide_rating).
+CREATE TABLE IF NOT EXISTS reviews (
+  id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  item_id    bigint NOT NULL REFERENCES items,
+  order_id   bigint NOT NULL UNIQUE REFERENCES orders,
+  user_id    bigint NOT NULL REFERENCES users,
+  rating     numeric(2,1) NOT NULL CHECK (rating BETWEEN 0.5 AND 5),
+  body       text NOT NULL DEFAULT '' CHECK (length(body) <= 1000),
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS reviews_item ON reviews (item_id);
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                  WHERE table_schema = current_schema() AND table_name = 'items' AND column_name = 'hide_rating') THEN
+    ALTER TABLE items ADD COLUMN hide_rating boolean NOT NULL DEFAULT false;
+  END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS items_product ON items (category_id, lower(title));
 CREATE INDEX IF NOT EXISTS orders_offer ON orders (user_id, offer_id) WHERE offer_id IS NOT NULL;

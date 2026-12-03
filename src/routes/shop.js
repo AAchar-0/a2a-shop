@@ -54,6 +54,8 @@ shop.get('/api/items', async (req, res) => {
   }
   const rows = await many(
     `SELECT i.id, i.title, i.price_kes AS price, (i.stock = 0) AS "soldOut", c.name AS category, c.id AS "categoryId",
+            CASE WHEN i.hide_rating THEN NULL ELSE (SELECT round(avg(r.rating), 1)::float FROM reviews r JOIN items s ON s.id = r.item_id WHERE s.category_id = i.category_id AND lower(s.title) = lower(i.title)) END AS rating,
+            CASE WHEN i.hide_rating THEN 0 ELSE (SELECT count(*)::int FROM reviews r JOIN items s ON s.id = r.item_id WHERE s.category_id = i.category_id AND lower(s.title) = lower(i.title)) END AS ratings,
             (SELECT id FROM item_images WHERE item_id = i.id ORDER BY id LIMIT 1) AS image
        FROM items i JOIN categories c ON c.id = i.category_id
       WHERE ${where.join(' AND ')} ORDER BY ${sort.order} LIMIT 25`, params);
@@ -68,7 +70,9 @@ shop.get('/api/items', async (req, res) => {
 shop.get('/api/items/:id', async (req, res) => {
   const itemId = v.id(req.params.id);
   const row = await one(
-    `SELECT i.id, i.title, i.description, i.price_kes AS price, i.price_currency AS currency, i.price_amount::float AS amount, (i.stock = 0) AS "soldOut",
+    `SELECT i.id, i.title, i.description, CASE WHEN i.hide_rating THEN NULL ELSE (SELECT round(avg(r.rating), 1)::float FROM reviews r JOIN items s ON s.id = r.item_id WHERE s.category_id = i.category_id AND lower(s.title) = lower(i.title)) END AS rating,
+            CASE WHEN i.hide_rating THEN 0 ELSE (SELECT count(*)::int FROM reviews r JOIN items s ON s.id = r.item_id WHERE s.category_id = i.category_id AND lower(s.title) = lower(i.title)) END AS ratings,
+            i.price_kes AS price, i.price_currency AS currency, i.price_amount::float AS amount, (i.stock = 0) AS "soldOut",
             (i.stock > 0 AND i.stock = i.reserved) AS "onHold", c.id AS "categoryId", c.name AS category,
             i.action_label AS "actionLabel", i.action_url AS "actionUrl", i.delivery_mode AS "deliveryMode"
        FROM items i JOIN categories c ON c.id = i.category_id WHERE i.id = $1 AND ${VISIBLE()}`, [itemId]);
@@ -79,6 +83,38 @@ shop.get('/api/items/:id', async (req, res) => {
   const images = await many('SELECT id, description FROM item_images WHERE item_id = $1 ORDER BY id', [itemId]);
   item.images = images.map((i) => ({ url: imageUrl(i.id, item.soldOut ? 'blur' : 'full'), description: i.description }));
   res.json(item);
+});
+
+// Reviews of this product. Items with the same title in the same category count as the same product, so a restocked
+// listing keeps its past reviews. Where an admin hid the rating, the stars and average are not sent (the words still are).
+shop.get('/api/items/:id/reviews', async (req, res) => {
+  const itemId = v.id(req.params.id);
+  const item = await one(`SELECT category_id, title, hide_rating FROM items i WHERE i.id = $1 AND ${VISIBLE()}`, [itemId]);
+  if (!item) throw new v.HttpError(404, 'This item is no longer available');
+  const rows = await many(
+    `SELECT r.rating::float AS rating, r.body, r.created_at AS "createdAt", split_part(u.name, ' ', 1) AS name
+       FROM reviews r JOIN items s ON s.id = r.item_id JOIN users u ON u.id = r.user_id
+      WHERE s.category_id = $1 AND lower(s.title) = lower($2) ORDER BY r.id DESC LIMIT 30`, [item.category_id, item.title]);
+  res.set('Cache-Control', 'public, max-age=5');
+  res.json({ hidden: item.hide_rating, items: rows.map((r) => ({ ...r, rating: item.hide_rating ? null : r.rating })) });
+});
+
+// A customer can rate a product once their order is delivered. One review for each order.
+shop.get('/api/orders/:ref/review', client, async (req, res) => {
+  const o = await one(`SELECT o.id, o.fulfilled_at, o.status, i.title FROM orders o JOIN items i ON i.id = o.item_id WHERE o.ref = $1 AND o.user_id = $2`, [String(req.params.ref), req.user.id]);
+  if (!o) throw new v.HttpError(404, 'Order not found');
+  const review = await one('SELECT rating::float AS rating, body FROM reviews WHERE order_id = $1', [o.id]);
+  res.json({ eligible: o.status === 'paid' && Boolean(o.fulfilled_at), title: o.title, review });
+});
+shop.post('/api/orders/:ref/review', client, limit('review', 10, 600), async (req, res) => {
+  const rating = Math.round(Number(req.body.rating) * 10) / 10;
+  if (!Number.isFinite(rating) || rating < 0.5 || rating > 5) throw new v.HttpError(400, 'Choose a rating from 0.5 to 5 stars');
+  const body = v.str(req.body.body, 'Review', { max: 1000, multiline: true });
+  const o = await one(`SELECT o.id, o.item_id FROM orders o WHERE o.ref = $1 AND o.user_id = $2 AND o.status = 'paid' AND o.fulfilled_at IS NOT NULL`, [String(req.params.ref), req.user.id]);
+  if (!o) throw new v.HttpError(409, 'You can review a product after you have received it.');
+  const made = await query('INSERT INTO reviews (item_id, order_id, user_id, rating, body) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (order_id) DO NOTHING', [o.item_id, o.id, req.user.id, rating, body]);
+  if (!made.rowCount) throw new v.HttpError(409, 'You have already reviewed this order.');
+  res.sendStatus(204);
 });
 
 // The server, not the browser, decides whether you get the sharp or the blurred picture.

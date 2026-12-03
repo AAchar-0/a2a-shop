@@ -118,6 +118,51 @@ export function codeField(label, length = 6, { letters = false } = {}) {
   draw();
   return [h('label', { for: id }, label), box];
 }
+// Five stars showing a rating such as 4.8: the gold layer is cut to value/5 of the width.
+export function stars(value, { label = true } = {}) {
+  const fill = h('span', { class: 'stars-fill', 'aria-hidden': 'true' }, '★★★★★');
+  fill.style.width = `${Math.max(0, Math.min(5, value)) * 20}%`; // set from script: the page's security policy blocks style attributes in markup
+  const el = h('span', { class: 'stars', role: 'img', 'aria-label': `${value} out of 5 stars` }, h('span', { class: 'stars-base', 'aria-hidden': 'true' }, '★★★★★'), fill);
+  return label ? h('span', { class: 'stars-line' }, el, h('span', { class: 'muted' }, ` ${value.toFixed(1)}`)) : el;
+}
+
+// A star picker that can be slid: drag across the stars for a rating such as 4.8 or 3.2. A plain tap fills the
+// whole star it lands on, plus every star before it. Arrow keys change it by 0.1. Returns { el, get }.
+export function starInput(start = 0, onChange = () => {}) {
+  let value = start;
+  const fill = h('span', { class: 'stars-fill', 'aria-hidden': 'true' }, '★★★★★');
+  const track = h('span', { class: 'stars-track', role: 'slider', tabindex: '0', 'aria-label': 'Your rating', 'aria-valuemin': '0.5', 'aria-valuemax': '5', 'aria-valuenow': String(start) },
+    h('span', { class: 'stars-base', 'aria-hidden': 'true' }, '★★★★★'), fill);
+  const out = h('span', { class: 'muted', 'aria-live': 'polite' });
+  const set = (n) => {
+    value = Math.round(Math.max(0.5, Math.min(5, n)) * 10) / 10;
+    fill.style.width = `${value * 20}%`;
+    track.setAttribute('aria-valuenow', String(value));
+    out.textContent = ` ${value.toFixed(1)} of 5`;
+    onChange(value);
+  };
+  const at = (e) => { const r = track.getBoundingClientRect(); return ((e.clientX - r.left) / r.width) * 5; };
+  let down = null;
+  track.addEventListener('pointerdown', (e) => { down = { x: e.clientX, moved: false }; track.setPointerCapture(e.pointerId); set(at(e)); });
+  track.addEventListener('pointermove', (e) => { if (!down) return; if (Math.abs(e.clientX - down.x) > 4) down.moved = true; set(at(e)); });
+  track.addEventListener('pointerup', (e) => { if (!down) return; if (!down.moved) set(Math.ceil(at(e))); down = null; }); // a tap: the whole star
+  track.addEventListener('pointercancel', () => { down = null; });
+  track.addEventListener('keydown', (e) => {
+    const step = { ArrowRight: 0.1, ArrowUp: 0.1, ArrowLeft: -0.1, ArrowDown: -0.1 }[e.key];
+    if (step) { e.preventDefault(); set((value || 0) + step); }
+  });
+  if (start) set(start);
+  return { el: h('span', { class: 'stars-line' }, track, out), get: () => value };
+}
+
+// A short message that confirms an action ("Published successfully"). It stays a few seconds, then goes.
+export function toast(text) {
+  document.querySelector('.toast')?.remove();
+  const el = h('div', { class: 'toast', role: 'status' }, text);
+  document.body.append(el);
+  setTimeout(() => el.remove(), 4000);
+}
+
 // "3 min ago" for a time that is close, so "last seen" reads at a glance.
 export function ago(d) {
   const s = Math.max(0, Math.round((Date.now() - new Date(d).getTime()) / 1000));

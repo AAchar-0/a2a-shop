@@ -896,3 +896,58 @@ test('offers: a price group gets a percentage off for a set number of orders, on
   assert.equal(listed.linked[0].email, 'vera@example.com');
   assert.equal((await owner.del(`/api/admin/offers/${id}`)).status, 204);
 });
+
+test('reviews: only after delivery, one per order, decimal ratings, averages in the shop, admins can hide the rating', async () => {
+  await app.db.query('DELETE FROM rate_limits');
+  const cat = (await app.db.query('SELECT id FROM categories ORDER BY id LIMIT 1')).rows[0].id;
+  const rita = await client('rita');
+  const sam = await client('sam');
+  const first = await newItem({ categoryId: cat, price: 700 });
+  const twin = await newItem({ categoryId: cat, price: 700 }); // same title and category: the same product
+  await app.db.query('UPDATE items SET title = $2 WHERE id IN ($1, $3)', [first, 'Review Boots', twin]);
+  const ids = {};
+  for (const [who, item] of [[rita, first], [sam, twin]]) {
+    const o = await who.post('/api/orders', { itemId: item, phone: '0700000201', delivery: 'Nairobi CBD pickup' });
+    assert.equal(o.status, 201);
+    await callback(o.data.ref, app.mpesa.pushes.at(-1).id, { amount: 700, receipt: `QKREV${item}` });
+    ids[item] = o.data.ref;
+  }
+  assert.equal((await rita.get(`/api/orders/${ids[first]}/review`)).data.eligible, false, 'not delivered yet');
+  assert.equal((await rita.post(`/api/orders/${ids[first]}/review`, { rating: 4.8, body: 'x' })).status, 409);
+  await app.db.query('UPDATE orders SET fulfilled_at = now() WHERE ref = ANY($1)', [Object.values(ids)]);
+  assert.equal((await rita.get(`/api/orders/${ids[first]}/review`)).data.eligible, true);
+  assert.equal((await rita.post(`/api/orders/${ids[first]}/review`, { rating: 7 })).status, 400);
+  assert.equal((await rita.post(`/api/orders/${ids[first]}/review`, { rating: 0 })).status, 400);
+  assert.equal((await sam.post(`/api/orders/${ids[first]}/review`, { rating: 3 })).status, 409, 'not their order');
+  assert.equal((await rita.post(`/api/orders/${ids[first]}/review`, { rating: 4.84, body: 'Lovely' })).status, 204);
+  assert.equal((await rita.post(`/api/orders/${ids[first]}/review`, { rating: 1 })).status, 409, 'one review per order');
+  assert.equal((await sam.post(`/api/orders/${ids[twin]}/review`, { rating: 3.2 })).status, 204);
+  assert.equal((await rita.get(`/api/orders/${ids[first]}/review`)).data.review.rating, 4.8);
+
+  // The average (4.0) is for the product, so it shows on both listings.
+  const detail = (await rita.get(`/api/items/${first}`)).data;
+  assert.deepEqual([detail.rating, detail.ratings], [4, 2]);
+  const listed = (await rita.get('/api/items')).data.items.find((i) => i.id === twin);
+  assert.deepEqual([listed.rating, listed.ratings], [4, 2]);
+  const reviews = (await rita.get(`/api/items/${twin}/reviews`)).data;
+  assert.deepEqual(reviews.items.map((r) => r.rating).sort(), [3.2, 4.8]);
+  assert.equal(reviews.items.every((r) => !r.name.includes(' ')), true, 'first name only');
+
+  // An admin hides the rating: no stars or average are sent, but the words stay.
+  assert.equal((await rita.post(`/api/admin/items/${first}/rating`, { hidden: true })).status, 401);
+  assert.equal((await admin.post(`/api/admin/items/${first}/rating`, { hidden: true })).status, 204);
+  const hidden = (await rita.get(`/api/items/${first}`)).data;
+  assert.deepEqual([hidden.rating, hidden.ratings], [null, 0]);
+  assert.equal((await rita.get(`/api/items/${first}/reviews`)).data.items.every((r) => r.rating === null), true);
+  assert.equal((await rita.get(`/api/items/${twin}`)).data.rating, 4, 'other listings are unchanged');
+  assert.equal((await admin.post(`/api/admin/items/${first}/rating`, { hidden: false })).status, 204);
+
+  // Sold-out items stay in the admin list, and restocking and publishing them brings them back.
+  await app.db.query(`UPDATE items SET stock = 0, sold_out_at = now() - interval '5 days' WHERE id = $1`, [first]);
+  await app.db.query(`UPDATE items SET status = 'removed' WHERE id = $1`, [first]);
+  assert.equal((await admin.get('/api/admin/items')).data.some((i) => i.id === first && i.status === 'removed'), true);
+  const full = (await admin.get(`/api/admin/items/${first}`)).data;
+  const back = await admin.put(`/api/admin/items/${first}`, { ...full, stock: 4, status: 'published', price: full.price, version: full.version });
+  assert.equal(back.status, 200);
+  assert.deepEqual((await rita.get(`/api/items/${first}`)).data.soldOut, false);
+});
