@@ -122,6 +122,8 @@ label{display:block;font-weight:600;margin:.7rem 0 .25rem}
 .code{position:relative;display:flex;gap:.35rem;justify-content:center;margin:.3rem 0}
 .square{flex:1 1 0;max-width:3rem;aspect-ratio:1;display:grid;place-items:center;border:1px solid var(--line);border-radius:10px;background:var(--bg);font-weight:800;font-size:clamp(.9rem,3.5vw,1.3rem)}
 .code:focus-within .square.next{border-color:var(--link)}
+button[hidden]{display:none!important}
+.saved{color:var(--accent-ink,var(--ink));font-weight:600;padding:.5rem .2rem}
 .call svg{width:1.1em;height:1.1em;vertical-align:-.2em;margin-right:.4em}
 .call h2 svg{margin-right:0}
 .call .hang svg{transform:rotate(135deg)}

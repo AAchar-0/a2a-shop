@@ -482,7 +482,7 @@ function account() {
       u.hasAvatar && act('Remove picture', async () => { await api('/api/profile/avatar', { method: 'DELETE' }); await refreshMe(); location.reload(); }),
       h('p', { class: 'muted' }, u.email, u.verified ? ' (confirmed)' : ' (not confirmed)'),
       !u.verified && act('Email me the confirmation link', async () => { await api('/api/auth/resend', { method: 'POST' }); alert('Sent. Check your email.'); }),
-      form(field('Name', 'name', { required: true, value: u.name }), 'Save name', async (f) => { await api('/api/profile', { method: 'PATCH', body: f }); await refreshMe(); drawNav(); })),
+      form(field('Name', 'name', { required: true, value: u.name }), 'Save name', async (f) => { await api('/api/profile', { method: 'PATCH', body: f }); await refreshMe(); drawNav(); }, { lock: true, editLabel: 'Edit name' })),
     h('h2', {}, 'Change password'),
     h('div', { class: 'panel' }, form([field('Current password', 'current', { type: 'password', required: true, autocomplete: 'current-password' }),
       field('New password', 'next', { type: 'password', required: true, minlength: '10', autocomplete: 'new-password' })], 'Change password',

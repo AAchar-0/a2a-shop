@@ -176,7 +176,36 @@ export const when = (d) => new Date(d).toLocaleString('en-KE', { dateStyle: 'med
 export const avatar = (id, large) => h('img', { class: large ? 'avatar large' : 'avatar', src: id ? `/media/avatar/${id}` : '/img/avatar.svg', alt: 'Profile picture' });
 
 // A form that shows its own errors and cannot be double-submitted.
-export function form(fields, submitLabel, onSubmit) {
+// Locks or unlocks every field inside root, leaving alone the ones that were disabled to begin with.
+function lockFields(root, on) {
+  for (const c of root.querySelectorAll('input, textarea, select')) {
+    if (on) { if (!c.disabled) { c.disabled = true; c.dataset.locked = '1'; } } else if (c.dataset.locked) { c.disabled = false; delete c.dataset.locked; }
+  }
+}
+const SAVED_FOR = 1500; // how long "Saved" shows before the Edit button takes its place
+
+// After a save the Save button becomes a short "Saved" message, then an Edit button, so nobody wonders whether it worked.
+// saveButton is the button that saves, root holds the fields to lock, editLabel names the Edit button ("Edit roles").
+export function settleAfterSave(saveButton, root, { editLabel = 'Edit', text = 'Saved' } = {}) {
+  lockFields(root, true);
+  saveButton.hidden = true;
+  const status = h('span', { class: 'saved', role: 'status' }, `✓ ${text}`);
+  const again = h('button', { type: 'button', class: 'ghost', onclick: () => { again.remove(); lockFields(root, false); saveButton.hidden = false; root.querySelector('input:not([type=hidden]), textarea, select')?.focus(); } }, editLabel);
+  saveButton.after(status);
+  setTimeout(() => status.replaceWith(again), SAVED_FOR);
+}
+
+// A Save button that is not part of a form (for example one that sits beside a list of ticks).
+export function saveButton(label, root, save, { editLabel = 'Edit' } = {}) {
+  const b = h('button', { type: 'button', onclick: async () => {
+    b.disabled = true;
+    try { const text = await save(); settleAfterSave(b, typeof root === 'function' ? root() : root, { editLabel, text: text || 'Saved' }); } catch (err) { alert(err.message); }
+    b.disabled = false;
+  } }, label);
+  return b;
+}
+
+export function form(fields, submitLabel, onSubmit, { lock = false, editLabel = 'Edit' } = {}) {
   const error = h('p', { class: 'error', role: 'alert' });
   const button = h('button', { type: 'submit' }, submitLabel);
   const el = h('form', {
@@ -185,7 +214,7 @@ export function form(fields, submitLabel, onSubmit) {
       if (button.disabled) return;
       error.textContent = '';
       button.disabled = true;
-      try { await onSubmit(Object.fromEntries(new FormData(el)), el); } catch (err) {
+      try { await onSubmit(Object.fromEntries(new FormData(el)), el); if (lock) settleAfterSave(button, el, { editLabel }); } catch (err) {
         error.textContent = err.message;
         // A wrong code turns its boxes red and shakes them; the person can type again straight away.
         const code = el.querySelector('.code');

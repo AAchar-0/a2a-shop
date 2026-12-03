@@ -1,6 +1,6 @@
 // The admin side. The server checks every action; hiding a button here is only for convenience.
 import { callPanel } from './call.js';
-import { h, api, session, money, when, ago, toast, stars, form, field, act, avatar, footer, chatBox, codeField, foreign, SIGNS, ratesCredit, locationLinks, icon, tabbar, tabName, mapBox, codeDigits, navItem, profileIcon } from './lib.js';
+import { h, api, session, money, when, ago, toast, stars, saveButton, form, field, act, avatar, footer, chatBox, codeField, foreign, SIGNS, ratesCredit, locationLinks, icon, tabbar, tabName, mapBox, codeDigits, navItem, profileIcon } from './lib.js';
 import { createBell } from './bell.js';
 
 const view = document.getElementById('view');
@@ -205,10 +205,12 @@ async function item(arg) {
     } });
   const photos = h('div', { class: 'grid' }, data.images.map((im) => {
     const text = h('input', { maxlength: '300', value: im.description, placeholder: 'Description (optional)', 'aria-label': 'Photo description' });
-    return h('div', { class: 'card' }, h('div', { class: 'photo' }, h('img', { src: im.url, alt: '' })), h('div', { class: 'body' }, text,
-      h('div', { class: 'row actions' }, act('Save', async () => { await api(`/api/admin/images/${im.id}`, { method: 'PATCH', body: { description: text.value } }); }),
+    const body = h('div', { class: 'body' });
+    body.append(text,
+      h('div', { class: 'row actions' }, saveButton('Save', body, async () => { await api(`/api/admin/images/${im.id}`, { method: 'PATCH', body: { description: text.value } }); }, { editLabel: 'Edit' }),
         data.images.length > 1 &&
-        act('Delete', async () => { await api(`/api/admin/images/${im.id}`, { method: 'DELETE' }); go(`#/item/${arg}`); }, 'danger'))));
+        act('Delete', async () => { await api(`/api/admin/images/${im.id}`, { method: 'DELETE' }); go(`#/item/${arg}`); }, 'danger')));
+    return h('div', { class: 'card' }, h('div', { class: 'photo' }, h('img', { src: im.url, alt: '' })), body);
   }));
   const notice = waiting && h('div', { class: 'safety' },
     `${waiting.by} saved changes that are not published yet. The form below shows them. `,
@@ -366,8 +368,8 @@ async function deliveries() {
         live ? act('Turn off', async () => { await dutyOff(); await draw(true); }) : act('Turn on live location', async () => { await dutyOn(); await draw(true); }, '')),
       h('div', { class: 'panel' }, h('h2', {}, 'Your phone number'), h('p', { class: 'muted' }, 'Customers see this number while their order is with you, so they can call you. Yours is never shown to anyone else.'),
         form([field('Phone number', 'phone', { type: 'tel', required: true, value: j.phone ? `0${j.phone.slice(3)}` : '' })], 'Save', async (f) => {
-          await api('/api/admin/courier/phone', { method: 'POST', body: f }); await draw(true);
-        })),
+          await api('/api/admin/courier/phone', { method: 'POST', body: f });
+        }, { lock: true, editLabel: 'Edit number' })),
       h('h2', {}, `My orders (${j.mine.length} of ${j.max})`),
       j.mine.length ? h('ul', { class: 'list' }, j.mine.map((o) => jobCard(o, true))) : h('p', { class: 'muted' }, 'Nothing assigned to you.'),
       h('h2', {}, 'Ready to take'),
@@ -486,7 +488,7 @@ async function profile() {
       try { await api('/api/admin/profile/avatar', { method: 'PUT', file: e.target.files[0] }); location.reload(); } catch (err) { alert(err.message); }
     } });
   show(h('div', { class: 'narrow' }, h('h1', {}, 'My profile'), h('div', { class: 'panel' }, avatar(u.hasAvatar && u.id, true), h('p', {}, picture),
-    form(field('Name', 'name', { required: true, value: u.name }), 'Save name', async (f) => { await api('/api/admin/profile', { method: 'PATCH', body: f }); await start(); })),
+    form(field('Name', 'name', { required: true, value: u.name }), 'Save name', async (f) => { await api('/api/admin/profile', { method: 'PATCH', body: f }); session.user.name = f.name; drawWho(); }, { lock: true, editLabel: 'Edit name' })),
   h('h2', {}, 'Change password'), h('div', { class: 'panel' }, form([field('Current password', 'current', { type: 'password', required: true }),
     field('New password', 'next', { type: 'password', required: true, minlength: '12', autocomplete: 'new-password' })], 'Change', async (f, el) => {
     await api('/api/admin/profile/password', { method: 'POST', body: f }); el.reset(); alert('Password changed.');
@@ -517,12 +519,12 @@ async function team() {
     const el = h('div', { 'aria-label': `Roles for ${s.name}`, onchange: sync },
       h('div', { class: 'roles', role: 'group' }, h('span', { class: 'muted' }, 'Roles:'), boxes),
       h('div', { class: 'roles', role: 'group' }, h('span', { class: 'muted' }, 'Or a group of its own:'), groups), sectorRow,
-      h('div', { class: 'row' }, act('Save roles', async () => {
+      h('div', { class: 'row' }, saveButton('Save roles', () => el, async () => {
         const chosen = [...inputs(boxes), ...inputs(groups)].filter((i) => i.checked).map((i) => i.value);
         const picked = sectorRow.hidden ? [] : inputs(sectors).filter((i) => i.checked).map((i) => Number(i.value));
         await api(`/api/admin/staff/${s.id}/roles`, { method: 'PUT', body: { roles: chosen, sectors: picked } });
-        said.textContent = chosen.length ? 'Saved' : 'Saved: all roles';
-      }), said));
+        return chosen.length ? 'Saved' : 'Saved: all roles';
+      }, { editLabel: 'Edit roles' }), said));
     sync();
     return el;
   };
@@ -530,13 +532,14 @@ async function team() {
     if (action === 'remove' && !confirm(`Remove ${s.name}? They are signed out at once.`)) return;
     await api(`/api/admin/staff/${s.id}/${action}`, { method: 'POST' }); go('#/team');
   }, cls);
+  // Each row shows only the name, email and status. Everything else opens when the row's "Manage" is pressed.
   show(h('h1', {}, 'Admins'), h('p', { class: 'muted' }, 'Approve only people you know. Check the email with them first. Leave all roles unticked to give an admin every role.'), h('ul', { class: 'list' }, rows.map((s) => h('li', {}, h('div', { class: 'row' },
-    avatar(s.id), h('span', { class: 'grow' }, `${s.name} · ${s.email}`), h('span', { class: `tag ${s.status}` }, `${s.role} · ${s.status}`),
-    s.role === 'admin' && s.status !== 'pending' && s.status !== 'removed' && h('span', { class: 'tag' }, s.viewOnly ? 'view only' : 'publishing'),
+    avatar(s.id), h('span', { class: 'grow' }, `${s.name} · ${s.email}`), h('span', { class: `tag ${s.status}` }, `${s.role} · ${s.status}`)),
+    s.role === 'admin' && s.status !== 'removed' && h('details', { open: s.status === 'pending' }, h('summary', {}, s.status === 'pending' ? 'Approve or remove' : 'Manage this admin'), h('div', { class: 'row' },
+    s.status !== 'pending' && h('span', { class: 'tag' }, s.viewOnly ? 'view only' : 'publishing'),
     s.role === 'admin' && [s.status === 'pending' && (s.confirmed ? [run(s, 'approve', 'Approve for publishing', ''), run(s, 'approve-view', 'Approve as view only', 'second')] : h('span', { class: 'muted' }, 'waiting for email confirmation')), s.status === 'active' && run(s, 'suspend', 'Suspend'),
       ['active', 'suspended'].includes(s.status) && (s.viewOnly ? run(s, 'publishing', 'Allow publishing') : run(s, 'view-only', 'Make view only')),
-      s.status === 'suspended' && run(s, 'restore', 'Restore'), s.status !== 'removed' && run(s, 'remove', 'Remove', 'danger')]),
-    s.role === 'admin' && s.status !== 'removed' && roles(s)))));
+      s.status === 'suspended' && run(s, 'restore', 'Restore'), s.status !== 'removed' && run(s, 'remove', 'Remove', 'danger')]), s.status !== 'pending' && roles(s))))));
 }
 
 const period = (days) => (days === 1 ? 'today' : `the last ${days} days`);
@@ -595,8 +598,8 @@ async function performance() {
       h('details', {}, h('summary', {}, 'How the score is worked out'), h('p', { class: 'muted pre' }, 'Each admin gets a score out of 100.\nAnswer speed (35): how fast chats are answered, against the 10 minute limit.\nChat reliability (25): chats answered in time, out of chats answered, passed on or overdue.\nWork done (25): items added, edited, orders delivered and payment actions. Six points a day is full marks.\nTime online (15): time with the admin page open. Three hours a day is full marks.\nOnly the parts that fit an admin\'s roles count, so nobody is marked down for work they cannot do. Admins in view only mode are not scored on work done.')),
       h('ul', { class: 'list' }, data.admins.map((r) => ({ r, score: score(r, periodChosen) })).sort((a, b) => b.score - a.score || b.r.answered - a.r.answered || a.r.name.localeCompare(b.r.name))
         .map(({ r, score: points }, place) => h('li', {}, h('div', { class: 'row' }, h('strong', {}, `#${place + 1}`), avatar(r.id), h('strong', { class: 'grow' }, r.name), h('span', { class: 'tag' }, `Score ${points}/100`),
-        h('span', { class: `tag ${r.online ? 'active' : ''}` }, r.online ? 'online' : r.lastSeen ? `last seen ${when(r.lastSeen)}` : 'offline'),
-        h('span', { class: 'tag' }, r.roles.length ? r.roles.join(', ') : 'all roles'), r.viewOnly && h('span', { class: 'tag' }, 'view only')), figures(r)))),
+        h('span', { class: `tag ${r.online ? 'active' : ''}` }, r.online ? 'online' : r.lastSeen ? `last seen ${when(r.lastSeen)}` : 'offline')),
+        h('details', {}, h('summary', {}, 'Show details'), h('div', { class: 'row' }, h('span', { class: 'tag' }, r.roles.length ? r.roles.join(', ') : 'all roles'), r.viewOnly && h('span', { class: 'tag' }, 'view only')), figures(r))))),
       !data.admins.length && h('p', {}, 'There are no admins yet.')].filter(Boolean));
   }
   show(h('h1', {}, 'Admin performance'), h('p', { class: 'muted' }, 'Updates on its own. "Time online" is time with the admin page open.'), h('div', { class: 'narrow' }, choose), body);
