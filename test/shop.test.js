@@ -1033,23 +1033,49 @@ test('item deals: a supervisor lowers a price by percent or money, customers pay
   assert.equal((await buyer.get(`/api/items/${item}`)).data.sale, null, 'switched off');
 });
 
+test('item deals: items admins can look but only supervisors and the main admin can make, change or delete', async () => {
+  await app.db.query('DELETE FROM rate_limits');
+  const staffer = async (email, name, roles) => {
+    await browser(app.base).post('/api/admin/auth/request', { email, name, password: PASS });
+    const { id } = await one('SELECT id FROM users WHERE email = $1', [email]);
+    await confirm(email);
+    await owner.post(`/api/admin/staff/${id}/approve`);
+    const b = browser(app.base);
+    await enrol(b, email);
+    assert.equal((await owner.put(`/api/admin/staff/${id}/roles`, { roles, sectors: [] })).status, 204);
+    return b;
+  };
+  const ivy = await staffer('ivy.deals@example.com', 'Ivy Items Admin', ['items']);
+  const sam = await staffer('sam.deals@example.com', 'Sam Supervisor', ['supervisor']);
+  const cat = (await app.db.query('SELECT id FROM categories ORDER BY id LIMIT 1')).rows[0].id;
+  const item = await newItem({ categoryId: cat, price: 1000 });
+  assert.equal((await ivy.get('/api/admin/deals')).status, 200, 'an items admin can look');
+  assert.equal((await ivy.post('/api/admin/deals', { itemId: item, kind: 'percent', value: 10 })).status, 403);
+  const made = await sam.post('/api/admin/deals', { itemId: item, kind: 'percent', value: 10 });
+  assert.equal(made.status, 201);
+  assert.equal((await ivy.patch(`/api/admin/deals/${made.data.id}`, { active: false })).status, 403);
+  assert.equal((await ivy.del(`/api/admin/deals/${made.data.id}`)).status, 403);
+  assert.equal((await sam.get('/api/admin/deals')).data.some((d) => d.itemId === item && d.active), true, 'still on');
+  assert.equal((await owner.del(`/api/admin/deals/${made.data.id}`)).status, 204);
+});
+
 test('item deals: the admin routes validate, share deals between staff, and log the real person', async () => {
   await app.db.query('DELETE FROM rate_limits');
   const cat = (await app.db.query('SELECT id FROM categories ORDER BY id LIMIT 1')).rows[0].id;
   const item = await newItem({ categoryId: cat, price: 1000 });
-  assert.equal((await admin.post('/api/admin/deals', { itemId: item, kind: 'percent', value: 95 })).status, 400);
-  assert.equal((await admin.post('/api/admin/deals', { itemId: item, kind: 'amount', value: 1000 })).status, 400, 'money off must be less than the price');
-  const made = await admin.post('/api/admin/deals', { itemId: item, kind: 'amount', value: 150 });
+  assert.equal((await owner.post('/api/admin/deals', { itemId: item, kind: 'percent', value: 95 })).status, 400);
+  assert.equal((await owner.post('/api/admin/deals', { itemId: item, kind: 'amount', value: 1000 })).status, 400, 'money off must be less than the price');
+  const made = await owner.post('/api/admin/deals', { itemId: item, kind: 'amount', value: 150 });
   assert.equal(made.status, 201);
-  assert.equal((await admin.post('/api/admin/deals', { itemId: item, kind: 'percent', value: 10 })).status, 409, 'one deal per item');
-  const listed = (await admin.get('/api/admin/deals')).data.find((d) => d.itemId === item);
+  assert.equal((await owner.post('/api/admin/deals', { itemId: item, kind: 'percent', value: 10 })).status, 409, 'one deal per item');
+  const listed = (await owner.get('/api/admin/deals')).data.find((d) => d.itemId === item);
   assert.deepEqual([listed.sale, listed.offKes, listed.percent, listed.active], [850, 150, null, true]);
-  assert.equal((await admin.patch(`/api/admin/deals/${made.data.id}`, { kind: 'percent', value: 20 })).status, 204);
-  assert.equal((await admin.get('/api/admin/deals')).data.find((d) => d.itemId === item).sale, 800);
-  assert.equal((await admin.patch(`/api/admin/deals/${made.data.id}`, { active: false })).status, 204);
+  assert.equal((await owner.patch(`/api/admin/deals/${made.data.id}`, { kind: 'percent', value: 20 })).status, 204);
+  assert.equal((await owner.get('/api/admin/deals')).data.find((d) => d.itemId === item).sale, 800);
+  assert.equal((await owner.patch(`/api/admin/deals/${made.data.id}`, { active: false })).status, 204);
   const log = (await app.db.query(`SELECT a.action, a.target, u.email FROM audit_log a JOIN users u ON u.id = a.actor_id WHERE a.action LIKE 'deal.%' ORDER BY a.id DESC LIMIT 3`)).rows;
   assert.equal(log.every((r) => r.email === 'owner@example.com' || r.email.includes('@')), true);
   assert.match(log[0].target, /deal made by/, 'the log names who made the deal, and the actor stays the person who really acted');
-  assert.equal((await admin.del(`/api/admin/deals/${made.data.id}`)).status, 204);
-  assert.equal((await admin.get('/api/admin/deals')).data.some((d) => d.itemId === item), false);
+  assert.equal((await owner.del(`/api/admin/deals/${made.data.id}`)).status, 204);
+  assert.equal((await owner.get('/api/admin/deals')).data.some((d) => d.itemId === item), false);
 });

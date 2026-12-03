@@ -1,7 +1,7 @@
-// Item deals: a supervisor (or an admin with the items role, or the main admin) lowers the price of one item for everyone,
-// either by a percentage or by a fixed amount of money. Customers see the real price struck through and the deal.
-// Everyone who may use deals sees all of them and can change them. The list says who made and who last changed each one,
-// and the activity log records who really did each change, so nobody can be blamed for something they did not do.
+// Item deals: a supervisor or the main admin lowers the price of one item for everyone, either by a percentage or by a fixed
+// amount of money. Customers see the real price struck through and the deal. Admins who manage items can see the deals but
+// cannot make or change them. Supervisors and the main admin share all deals. The list says who made and who last changed each
+// one, and the activity log records who really did each change, so nobody can be blamed for something they did not do.
 import { Router } from 'express';
 import { query, one, many } from '../db.js';
 import { staff, audit, can, VIEW_ONLY_MESSAGE } from '../auth.js';
@@ -10,7 +10,8 @@ import * as v from '../security/validate.js';
 
 export const deals = Router();
 const allowed = [staff, (req, res, next) => {
-  if (!(can(req.user, 'items') || req.user.roles.includes('supervisor'))) throw new v.HttpError(403, 'Item deals are for supervisors and admins who manage items.');
+  const maker = req.user.role === 'owner' || req.user.roles.includes('supervisor');
+  if (req.method === 'GET' ? !(maker || can(req.user, 'items')) : !maker) throw new v.HttpError(403, 'Only supervisors and the main admin can make or change deals.');
   if (req.method !== 'GET' && req.user.view_only) throw new v.HttpError(403, VIEW_ONLY_MESSAGE);
   next();
 }];

@@ -410,6 +410,7 @@ const GROUP_NAMES = { admin: 'Admins', supervisor: 'Supervisors', deliverer: 'De
 // Item deals: a supervisor, or an admin who manages items, lowers one item's price for everyone.
 async function dealsPage() {
   const list = await api('/api/admin/deals');
+  const maker = isOwner() || isSupervisor(); // other admins can look at deals but not change them
   let chosen = null;
   const picked = h('p', { class: 'muted', 'aria-live': 'polite' }, 'No item chosen yet.');
   const results = h('ul', { class: 'list' });
@@ -440,16 +441,16 @@ async function dealsPage() {
       h('div', { class: 'row' }, h('strong', { class: 'grow' }, d.title), h('span', { class: 'tag' }, d.active ? 'on' : 'off')),
       h('div', { class: 'price' }, h('s', { class: 'was' }, money(d.price)), ' ', money(d.sale), h('span', { class: 'tag offer' }, d.percent ? `${d.percent}% off` : `KES ${d.offKes} off`)),
       h('div', { class: 'muted' }, `Made by ${d.createdBy || 'someone who has left'} · last changed by ${d.changedBy || 'someone who has left'}, ${when(d.updatedAt)}`),
-      h('details', {}, h('summary', {}, 'Change this deal'), edit),
-      h('div', { class: 'row' }, act(d.active ? 'Switch off' : 'Switch on', async () => { await api(`/api/admin/deals/${d.id}`, { method: 'PATCH', body: { active: !d.active } }); go('#/deals'); }),
+      maker && h('details', {}, h('summary', {}, 'Change this deal'), edit),
+      maker && h('div', { class: 'row' }, act(d.active ? 'Switch off' : 'Switch on', async () => { await api(`/api/admin/deals/${d.id}`, { method: 'PATCH', body: { active: !d.active } }); go('#/deals'); }),
         act('Delete', async () => { if (confirm('Delete this deal?')) { await api(`/api/admin/deals/${d.id}`, { method: 'DELETE' }); go('#/deals'); } }, 'danger')));
   };
   show(h('h1', {}, 'Item deals'),
-    h('p', { class: 'muted' }, 'Lower the price of one item for everyone. Customers see the real price struck through, the new price and the deal. Supervisors, admins who manage items and the main admin all see and change the same deals. The activity log records who made each change.'),
-    h('div', { class: 'panel' }, h('h2', {}, 'New deal'), search, results, picked, make),
+    h('p', { class: 'muted' }, maker ? 'Lower the price of one item for everyone. Customers see the real price struck through, the new price and the deal. Supervisors and the main admin share the same deals. The activity log records who made each change.' : 'These are the deals supervisors and the main admin have made. You can look at them but not change them.'),
+    maker && h('div', { class: 'panel' }, h('h2', {}, 'New deal'), search, results, picked, make),
     h('h2', {}, 'Current deals'),
     h('ul', { class: 'list' }, list.length ? list.map(row) : h('li', { class: 'muted' }, 'No deals yet.')));
-  look().catch(() => {});
+  if (maker) look().catch(() => {});
 }
 
 async function offersPage() {

@@ -268,7 +268,8 @@ export const act = (label, fn, cls = 'ghost') => h('button', {
     if (!b.isConnected) return; // the page moved on
     b.removeAttribute('aria-busy');
     b.textContent = result;
-    setTimeout(() => { b.replaceChildren(...original); b.disabled = false; }, result === '✓ Done' ? 900 : 2200);
+    b.classList.add(result === '✓ Done' ? 'is-done' : 'is-failed'); // the colour shows the result too
+    setTimeout(() => { b.classList.remove('is-done', 'is-failed'); b.replaceChildren(...original); b.disabled = false; }, result === '✓ Done' ? 900 : 2200);
   },
 }, label);
 

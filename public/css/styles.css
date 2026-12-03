@@ -1,8 +1,8 @@
 /* Colours live in variables, so a theme is just a different set of values.
    Every colour is a single flat value.
    Light (default): white, black text, soft green = accent, soft orange = secondary. */
-:root { --bg:#fff; --surface:#f6f9f6; --ink:#111; --muted:#4d5651; --line:#dfe6e0; --accent:#9ed3ac; --accent-soft:#e6f4ea; --second:#f8c08a; --second-soft:#fdeede; --on:#111; --danger:#a3241b; --link:#1d6b39; --thumb:#f8c08a; --foot:2.2rem; --tabs:0rem; color-scheme:light; }
-:root[data-theme="dark"] { --bg:#111613; --surface:#1a221d; --ink:#edf3ee; --muted:#a9b6ad; --line:#2d3931; --accent:#86c897; --accent-soft:#1f3326; --second:#eaa866; --second-soft:#3a2b1c; --on:#101411; --danger:#ff9a90; --link:#9bdcad; --thumb:#86c897; color-scheme:dark; }
+:root { --btn-neutral:#e3e8e4; --btn-neutral-line:#cfd8d1; --btn-danger:#fbe3e0; --on-danger:#fff; --bg:#fff; --surface:#f6f9f6; --ink:#111; --muted:#4d5651; --line:#dfe6e0; --accent:#9ed3ac; --accent-soft:#e6f4ea; --second:#f8c08a; --second-soft:#fdeede; --on:#111; --danger:#a3241b; --link:#1d6b39; --thumb:#f8c08a; --foot:2.2rem; --tabs:0rem; color-scheme:light; }
+:root[data-theme="dark"] { --btn-neutral:#2a362e; --btn-neutral-line:#3a4a40; --btn-danger:#3a1f1c; --on-danger:#1a0d0b; --bg:#111613; --surface:#1a221d; --ink:#edf3ee; --muted:#a9b6ad; --line:#2d3931; --accent:#86c897; --accent-soft:#1f3326; --second:#eaa866; --second-soft:#3a2b1c; --on:#101411; --danger:#ff9a90; --link:#9bdcad; --thumb:#86c897; color-scheme:dark; }
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--ink);font:1rem/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;min-height:100vh;display:flex;flex-direction:column}
 body:has(.dock){padding-bottom:calc(var(--foot) + var(--tabs))}
@@ -58,11 +58,16 @@ nav a[aria-current="page"]{background:var(--accent-soft)}
   html.progress-scroll::-webkit-scrollbar{display:none;width:0;height:0}
 }
 
-button,.button{font:inherit;font-weight:600;cursor:pointer;border:1px solid transparent;border-radius:8px;padding:.55rem 1.1rem;background:var(--accent);color:var(--on);text-decoration:none;display:inline-block}
+button,.button{font:inherit;font-size:.9rem;font-weight:600;cursor:pointer;border:1px solid transparent;border-radius:8px;padding:.4rem .85rem;background:var(--accent);color:var(--on);text-decoration:none;display:inline-block}
 button:hover{filter:brightness(.96)} button:disabled{opacity:.55;cursor:wait}
 .second{background:var(--second)}
-.ghost{background:transparent;border-color:var(--line);color:var(--ink)}
-.danger{background:transparent;border-color:var(--danger);color:var(--danger)}
+/* Buttons are always filled, never an outline on the page colour. Colour and opacity show their state. */
+.ghost{background:var(--btn-neutral);border-color:var(--btn-neutral-line);color:var(--ink)}
+.danger{background:var(--btn-danger);border-color:var(--danger);color:var(--danger)}
+button.is-done{background:var(--accent);border-color:transparent;color:var(--on)}
+button.is-failed{background:var(--danger);border-color:var(--danger);color:var(--on-danger)}
+button[aria-busy="true"]{opacity:.75}
+button:disabled:not([aria-busy]){opacity:.5}
 
 /* Round icon buttons (home and theme). */
 .icon-btn{width:2.75rem;height:2.75rem;padding:0;display:grid;place-items:center;flex:none;border-radius:50%;background:transparent;border:1px solid var(--line);color:var(--ink);text-decoration:none}
@@ -94,7 +99,7 @@ label{display:block;font-weight:600;margin:.7rem 0 .25rem}
 .intro p{margin:.2rem 0 1rem}
 .chips{display:flex;gap:.4rem;overflow-x:auto;padding:.4rem 0 .8rem}
 .chips button{white-space:nowrap}
-.chips button:not([aria-pressed="true"]){background:var(--surface);border-color:var(--line);color:var(--ink)}
+.chips button:not([aria-pressed="true"]){background:var(--btn-neutral);border-color:var(--btn-neutral-line);color:var(--ink)}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:.9rem}
 .card{border:1px solid var(--line);border-radius:16px;overflow:hidden;text-decoration:none;color:var(--ink);background:var(--surface)}
 .card:hover{border-color:var(--accent)}
