@@ -10,6 +10,7 @@ import { hit, clearHits, limit, mailBudget } from '../security/http.js';
 import * as v from '../security/validate.js';
 import { avatarImage } from '../images.js';
 import { sendMail } from '../mailer.js';
+import { issueTicket, checkHuman, checkPlace } from '../human.js';
 import { publish } from '../events.js';
 import { goOffline } from '../turns.js';
 
@@ -43,11 +44,14 @@ const addressOf = (b) => ({
   country: v.str(b.country, 'Country', { max: 80 }), county: v.str(b.county, 'County', { max: 80 }), town: v.str(b.town, 'Town', { max: 80 }),
   street: v.str(b.street, 'Street', { max: 120 }), house: v.str(b.house, 'House or description', { max: 160 }),
 });
+accounts.get('/api/auth/human', limit('human', 60, 3600), (req, res) => { res.set('cache-control', 'no-store'); res.json(issueTicket()); });
 accounts.post('/api/auth/register', limit('register', 30, 3600), async (req, res) => {
   const email = v.email(req.body.email);
   const name = v.str(req.body.name, 'Name', { min: 2, max: 60 });
   const hash = await hashPassword(v.newPassword(req.body.password, 10));
   const ad = addressOf(req.body);
+  await checkPlace(ad.country, ad.county); // country (and county where the country has a list) are required at sign-up
+  await checkHuman(req.body.human);
   const mayEmail = await mailBudget(email);
   const user = await one(
     `INSERT INTO users (kind, role, email, name, password_hash, addr_country, addr_county, addr_town, addr_street, addr_house) VALUES ('client','client',$1,$2,$3,$4,$5,$6,$7,$8)
@@ -197,7 +201,7 @@ accounts.post('/api/admin/auth/logout', staffSetup, async (req, res) => {
 
 accounts.get('/api/admin/me', async (req, res) => {
   const u = await findSession(req, 'staff');
-  res.json(u ? { user: publicUser(u), csrf: u.csrf, setupRequired: u.mfa_pending } : { user: null });
+  res.json(u ? { user: publicUser(u), csrf: u.csrf, setupRequired: u.mfa_pending, mpesaTest: config.mpesa.env !== 'production' } : { user: null });
 });
 
 // A key that is not switched on yet is stored (encrypted) with the time it was made, and dropped after 30 minutes.

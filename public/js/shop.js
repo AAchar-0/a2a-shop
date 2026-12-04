@@ -1,6 +1,7 @@
 // The customer side. The part of the address after "#" chooses the page.
 import { callPanel } from './call.js';
 import { addressFields, addressLine, countryCode } from './address.js';
+import { startHuman } from './human.js';
 import { h, api, session, money, when, ago, codeDigits, stars, starInput, toast, form, field, act, avatar, footer, chatBox, codeField, foreign, SIGNS, ratesCredit, locationLinks, pickMap, icon, tabbar, tabName, mapBox, navItem, profileIcon } from './lib.js';
 import { createBell } from './bell.js';
 import { priceWith } from './offers.js';
@@ -592,11 +593,12 @@ function login() {
 }
 const done = (message) => authPage('Almost there', h('p', {}, message), h('a', { class: 'button', href: '#/login' }, 'Sign in'));
 function register() {
-  const where = addressFields();
+  const where = addressFields({}, { required: true });
+  const human = startHuman(where.selects);
   authPage('Create account', form([field('Name', 'name', { required: true, autocomplete: 'name' }), emailField(),
     field('Password', 'password', { type: 'password', required: true, minlength: '10', autocomplete: 'new-password', hint: 'At least 10 characters. A few unrelated words work well.' }),
-    h('details', { class: 'optional' }, h('summary', {}, 'Your address (optional)'), h('p', { class: 'muted' }, 'It fills in the delivery details when you order, and helps the map find you. You can change it later in your account.'), where.el)],
-  'Create account', async (f) => done((await api('/api/auth/register', { method: 'POST', body: { name: f.name, email: f.email, password: f.password, ...where.get() } })).message)));
+    h('div', { class: 'optional' }, h('p', {}, h('strong', {}, 'Where are you?')), h('p', { class: 'muted' }, 'Country and county (or province) are required. The rest is optional, fills in the delivery details when you order, and helps the map find you. You can change it later in your account.'), where.el)],
+  'Create account', async (f) => done((await api('/api/auth/register', { method: 'POST', body: { name: f.name, email: f.email, password: f.password, ...where.get(), human: await human.proof() } })).message)));
 }
 function forgot() {
   const noAccount = h('p', {});

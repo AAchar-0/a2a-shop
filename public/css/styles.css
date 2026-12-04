@@ -26,7 +26,7 @@ nav a{color:var(--ink);text-decoration:none;padding:.4rem .65rem;border-radius:8
 nav a[aria-current="page"]{background:var(--accent-soft)}
 [data-theme-toggle]{order:7}
 .n-cart{order:1}.n-auth{order:1}.n-chat{order:2}.n-orders{order:3}.bell{order:4}.n-share{order:5}.n-profile{order:6}
-.menu-btn,.theme-row,.tabbar{display:none}
+.menu-btn,.theme-row,.tabbar,.rowline,.more-btn,.more-panel{display:none}
 @media(min-width:901px){.menu,.menu[hidden]{display:contents}nav{display:contents}.bell-panel{right:3.5rem}.mobile-only{display:none!important}.bar>[data-theme-toggle]{display:flex;flex-direction:column;align-items:center;gap:.1rem;border:0;border-radius:8px;width:auto;height:auto;padding:.2rem .5rem}.bar>[data-theme-toggle] svg{width:1.35rem;height:1.35rem}.bar>[data-theme-toggle]::after{content:"\00a0";font-size:.68rem;line-height:1.2}}
 
 @media(max-width:900px){
@@ -48,7 +48,8 @@ nav a[aria-current="page"]{background:var(--accent-soft)}
   .menu nav{flex-direction:column;align-items:stretch;flex-wrap:nowrap;gap:.1rem}
   .menu nav a{padding:.65rem .75rem}
   .menu nav .nav-item{flex-direction:row;justify-content:flex-start;gap:.75rem;font-size:1rem;font-weight:400;width:100%;padding:.65rem .75rem}
-  .menu nav .nav-item .nav-label{white-space:normal}
+  .menu nav .nav-item .nav-label{white-space:normal;max-width:none}
+  .bar .more-btn{display:none!important}
   .menu nav .profile-link,.menu nav .n-cart{display:none}
   .menu nav>*{order:0}
   /* The header's bottom border is the scroll progress bar. */
@@ -320,3 +321,19 @@ html.has-bar .assistant-bubble{display:none}
 .chosen{background:var(--accent-soft);border-color:var(--accent)}
 .blurred{filter:blur(2.5px);transition:filter .2s}
 .loc-preview{margin:.5rem 0}.loc-preview[hidden]{display:none}
+
+/* Admin header on large screens: brand on the left, then a two-row grid of icon buttons in the right half. */
+@media(min-width:901px){
+  .bar.agrid{display:grid;grid-template-columns:1fr repeat(var(--c,6),4.4rem);grid-template-rows:auto auto;align-items:stretch;gap:0;padding-block:.3rem}
+  .bar.agrid .brand{grid-row:1/3;grid-column:1;align-self:center;margin-right:0}
+  .bar.agrid .rowline{display:block;grid-row:1;grid-column:2/-1;align-self:end;height:0;border-bottom:1px solid var(--line)}
+  .bar.agrid .nav-item,.bar.agrid>[data-theme-toggle]{width:4.4rem;box-sizing:border-box;padding:.3rem 0;justify-content:flex-start;align-items:center}
+  .bar.agrid .nav-item .nav-label{max-width:4.2rem;font-size:.62rem}
+  .bar.agrid .more-btn{display:flex}
+  .bar.agrid .in-more{display:none!important}
+  .more-panel:not([hidden]){display:block;position:absolute;top:100%;right:.5rem;margin-top:.35rem;z-index:7;width:14rem;max-height:calc(100vh - 6rem);overflow-y:auto;padding:.4rem;background:var(--bg);border:1px solid var(--line);border-radius:14px}
+  .bar.agrid .more-panel .nav-item{flex-direction:row;justify-content:flex-start;gap:.75rem;width:100%;padding:.55rem .75rem;font-size:.95rem;font-weight:400}
+  .bar.agrid .more-panel .nav-item .nav-label{max-width:none;font-size:.95rem}
+}
+
+button,.button{transition:translate .15s ease-out}

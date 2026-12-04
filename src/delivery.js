@@ -60,7 +60,7 @@ export const onDuty = (u) => Boolean(u?.located_at) && Date.now() - new Date(u.l
 
 // The admin has packed the order: free deliverers are told.
 export async function markReady(db, order, actor) {
-  const done = await db.query(`UPDATE orders SET dispatch = 'ready', ready_at = now() WHERE id = $1 AND dispatch = 'new' AND (handler_id = $2 OR $3) RETURNING ref`, [order.id, actor.id, actor.role === 'owner']);
+  const done = await db.query(`UPDATE orders SET dispatch = 'ready', ready_at = now() WHERE id = $1 AND dispatch = 'new' AND status = 'paid' AND (handler_id = $2 OR $3) RETURNING ref`, [order.id, actor.id, actor.role === 'owner']);
   if (!done.rowCount) return false;
   const { rows: free } = await db.query(
     `SELECT u.id FROM users u WHERE u.status = 'active' AND 'deliverer' = ANY(u.roles) AND u.located_at > now() - ${LOCATION_FRESH}
@@ -79,7 +79,7 @@ export async function claim(userId, orderId) {
     if (n >= MAX_JOBS) return { error: `You are already carrying ${MAX_JOBS} orders.` };
     const { rows: [o] } = await db.query(
       `UPDATE orders SET deliverer_id = $2, dispatch = 'assigned', assigned_at = now(), code_nonce = $3, code_tries = 0
-        WHERE id = $1 AND dispatch = 'ready' AND deliverer_id IS NULL RETURNING id, ref, user_id, handler_id, item_id`, [orderId, userId, randomToken(12)]);
+        WHERE id = $1 AND dispatch = 'ready' AND status = 'paid' AND deliverer_id IS NULL RETURNING id, ref, user_id, handler_id, item_id`, [orderId, userId, randomToken(12)]);
     if (!o) return { error: 'Someone else took this order.' };
     const { rows: [h] } = await db.query('SELECT name FROM users WHERE id = $1', [o.handler_id]);
     const { rows: [i] } = await db.query('SELECT title FROM items WHERE id = $1', [o.item_id]);
@@ -95,7 +95,7 @@ export async function handover(actor, orderId, code) {
     const { rows: [o] } = await db.query(
       `SELECT o.*, i.title, u.email, d.name AS deliverer FROM orders o JOIN items i ON i.id = o.item_id JOIN users u ON u.id = o.user_id LEFT JOIN users d ON d.id = o.deliverer_id
         WHERE o.id = $1 FOR UPDATE OF o`, [orderId]);
-    if (!o || o.dispatch !== 'assigned') return { error: 'This order is not waiting for a handover.' };
+    if (!o || o.dispatch !== 'assigned' || o.status !== 'paid') return { error: 'This order is not waiting for a handover.' };
     if (o.handler_id !== actor.id && actor.role !== 'owner') return { error: 'This order belongs to another admin.' };
     if (o.code_tries >= MAX_CODE_TRIES) return { error: 'Too many wrong codes. Ask the main admin.', locked: true };
     if (!safeEqual(String(code || '').trim(), codeFor(o))) {
@@ -103,7 +103,7 @@ export async function handover(actor, orderId, code) {
       return { error: 'Wrong code, try again', wrong: true };
     }
     await db.query(`UPDATE orders SET dispatch = 'out', left_at = now() WHERE id = $1`, [o.id]);
-    await notify(db, o.user_id, 'Your order has left the store', `"${o.title}" is on its way with ${twoNames(o.deliverer)}. Open the app to track your order.`, `#/track/${o.ref}`);
+    await notify(db, o.user_id, 'Your order has left the store', `"${o.title}" (order ${o.ref}) is on its way with ${twoNames(o.deliverer)}. Open the app to track your order.`, `#/track/${o.ref}`);
     await notify(db, o.deliverer_id, 'Handover done', `You are carrying ${o.ref}. Mark it delivered when it arrives.`, '#/deliveries');
     return { ok: true, email: o.email, deliverer: o.deliverer, ref: o.ref };
   });

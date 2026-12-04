@@ -15,7 +15,7 @@ export const addressLine = (a = {}) => [a.county, a.town, a.street, a.house, a.c
 export const countryCode = async (name) => (await countries()).find(([, n]) => n === name)?.[0] || '';
 
 const NOT_LISTED = 'My place is not listed';
-export function addressFields(a = {}) {
+export function addressFields(a = {}, { required = false } = {}) {
   const [cl, country] = field('Country', 'country', { tag: 'select' });
   const [kl, county] = field('County, province or state', 'county', { tag: 'select' });
   const [tl, town] = field('Town or area', 'town', { tag: 'select' });
@@ -32,6 +32,8 @@ export function addressFields(a = {}) {
     tl.hidden = town.hidden = !(county.value && towns);
     typing = Boolean(country.value) && (!counties || Boolean(county.value) && (!towns || town.value === NOT_LISTED));
     nl.hidden = other.hidden = !typing;
+    country.required = required;
+    county.required = required && !county.hidden; // a hidden box that is "required" would stop the form from sending
   };
   function setCounty(keepTown) {
     const list = data[county.value] || [];
@@ -50,16 +52,16 @@ export function addressFields(a = {}) {
   country.onchange = () => setCountry('', '');
   county.onchange = () => setCounty('');
   town.onchange = show;
-  fill(country, [], 'Choose a country (optional)');
+  fill(country, [], required ? 'Choose a country' : 'Choose a country (optional)');
   fill(county, [], 'Choose a county');
   fill(town, [], 'Choose a town');
   show();
   countries().then(async (list) => {
-    fill(country, list.map(([, n]) => n), 'Choose a country (optional)');
+    fill(country, list.map(([, n]) => n), required ? 'Choose a country' : 'Choose a country (optional)');
     country.value = a.country || '';
     await setCountry(a.county || '', a.town || '');
   }).catch(() => {});
   const el = h('div', { class: 'address' }, cl, country, kl, county, tl, town, nl, other, sl, street, hl, house);
   const get = () => ({ country: country.value, county: county.value, town: typing ? other.value.trim() : town.value, street: street.value.trim(), house: house.value.trim() });
-  return { el, get };
+  return { el, get, selects: [country, county] };
 }

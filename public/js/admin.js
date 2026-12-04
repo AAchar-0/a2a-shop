@@ -16,14 +16,65 @@ const bell = createBell('/api/admin/notifications');
 const isCourier = () => session.user.roles.includes('deliverer');
 const isSupervisor = () => session.user.roles.includes('supervisor');
 // Home and Profile sit in the bar at the bottom of phone screens.
+// Pages with an icon sit in the top bar on large screens; the others (and any that do not fit) go in the "More" drop-down.
+const PAGE_ICON = { items: 'tag', categories: 'grid', offers: 'percent', inventory: 'box', deals: 'coin', orders: 'basket', chats: 'chat', deliveries: 'truck', tracking: 'pin', team: 'users', performance: 'pulse', activity: 'list' };
+const ON_BAR = ['items', 'categories', 'inventory', 'orders', 'chats', 'deliveries', 'team', 'performance'];
+const PHONE_TABS = ['chats', 'orders', 'items', 'deliveries', 'categories'];
+let barPages = [];
+const signOut = async () => { await api('/api/admin/auth/logout', { method: 'POST' }); await start(); };
+// Home, up to three main pages, and Profile sit in the bar at the bottom of phone screens.
 const drawWho = () => tabbar(session.user ? [
   { label: 'Home', icon: icon('home'), href: '#/', match: (p) => p === '' || p === '/' },
+  ...PHONE_TABS.filter((r) => barPages.some((p) => p.r === r)).slice(0, 3).map((r) => ({ label: barPages.find((p) => p.r === r).t, icon: icon(PAGE_ICON[r]), href: `#/${r}`, match: (p) => p.startsWith(`/${r}`) })),
   { label: tabName(session.user.name), icon: profileIcon(session.user), href: '#/profile', match: (p) => p.startsWith('/profile') },
 ] : []);
+
+// Large screens: the icons fill a grid of two rows in the right half of the bar. The last two columns hold
+// notifications over More, and theme over Profile; the rest are the pages. Anything that does not fit goes in More.
+const COL_REM = 4.4;
+const moreBtn = document.getElementById('more');
+const morePanel = document.getElementById('more-panel');
+const place = (el, row, col) => { if (el) { el.style.gridRow = String(row); el.style.gridColumn = String(col); } };
+function layoutBar() {
+  const bar = document.querySelector('.bar');
+  if (!bar || !session.user) { if (moreBtn) moreBtn.hidden = true; return; }
+  const rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+  const maxCols = Math.max(3, Math.floor(window.innerWidth / 2 / (COL_REM * rem)));
+  const onBar = barPages.filter((p) => p.onBar);
+  const c = Math.min(maxCols, Math.ceil(onBar.length / 2) + 2);
+  const top = c - 2; // pages in the first row; the second row has as many
+  // Both rows have the same number of columns, so an empty place in the second row is filled with the next page from More.
+  for (const p of barPages.filter((x) => !x.onBar)) { if (onBar.length >= 2 * top) break; onBar.push(p); }
+  bar.style.setProperty('--c', String(c));
+  onBar.forEach((p, i) => {
+    const fits = i < 2 * top;
+    p.el.classList.toggle('in-more', !fits);
+    if (fits) place(p.el, i < top ? 1 : 2, (i < top ? i : i - top) + 2);
+  });
+  for (const p of barPages.filter((x) => !onBar.includes(x))) p.el.classList.add('in-more');
+  place(document.getElementById('bell'), 1, c);
+  place(document.querySelector('.bar>[data-theme-toggle]'), 1, c + 1);
+  place(moreBtn, 2, c);
+  place(nav.querySelector('.profile-link'), 2, c + 1);
+  moreBtn.hidden = false;
+  moreBtn.replaceChildren(h('span', { class: 'nav-icon' }, icon('menu')), h('span', { class: 'nav-label' }, 'More'));
+  morePanel.replaceChildren(...barPages.filter((p) => p.el.classList.contains('in-more')).map((p) => navItem({ href: `#/${p.r}`, icon: icon(p.ic), label: p.t, cls: 'more-row' })),
+    h('button', { type: 'button', class: 'nav-act danger-text', onclick: signOut }, 'Sign out'));
+}
+const openMore = (yes) => { morePanel.hidden = !yes; moreBtn.setAttribute('aria-expanded', String(yes)); };
+moreBtn.addEventListener('click', () => openMore(morePanel.hidden));
+document.addEventListener('click', (e) => { if (!morePanel.hidden && !morePanel.contains(e.target) && !moreBtn.contains(e.target)) openMore(false); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !morePanel.hidden) { openMore(false); moreBtn.focus(); } });
+window.addEventListener('hashchange', () => openMore(false));
+let relayout = 0;
+window.addEventListener('resize', () => { cancelAnimationFrame(relayout); relayout = requestAnimationFrame(layoutBar); });
 let live;
 let onLive = () => {};
 const banner = h('p', { class: 'safety mode', hidden: true }, 'View only mode: you can look at everything, but you cannot publish or change the live shop.');
 view.before(banner);
+// Safaricom's test environment can report "paid" without any real money moving, so staff are told when the shop is still in it.
+const testBanner = h('p', { class: 'safety mode', role: 'alert', hidden: true }, 'M-Pesa is in TEST mode: orders can show as paid without real money. Do not treat them as real sales.');
+view.before(testBanner);
 // Reminders from the main admin, shown on every page until acknowledged.
 const notes = h('div', { class: 'notes' });
 view.before(notes);
@@ -707,20 +758,23 @@ async function route() {
   clearInterval(timer);
   const [, first, token] = location.hash.split('/');
   if (first === 'confirm') return confirmRequest(token);
-  if (!session.user) { banner.hidden = true; dutyNote.replaceChildren(); return signedOut(); }
+  if (!session.user) { banner.hidden = true; testBanner.hidden = true; dutyNote.replaceChildren(); return signedOut(); }
   const [, asked, arg] = location.hash.split('/');
   // The main admin can change someone's mode at any time, so ask again on every page.
   const me = await api('/api/admin/me');
   if (!me.user) return start();
   session.user = me.user;
   banner.hidden = !me.user.viewOnly;
+  testBanner.hidden = !me.mpesaTest;
   const links = [can('items') && ['items', 'Items'], isOwner() && ['categories', 'Categories'], isOwner() && ['offers', 'Offers'], isOwner() && ['inventory', 'Inventory'], (can('items') || isSupervisor()) && ['deals', 'Deals'], can('delivery', 'payments') && ['orders', 'Orders'], can('chats') && ['chats', 'Chats'], isCourier() && ['deliveries', 'Deliveries'], (isOwner() || isSupervisor()) && ['tracking', 'Tracking'],
     ...(isOwner() ? [['team', 'Admins'], ['performance', 'Performance'], ['activity', 'Activity']] : []), ['profile', 'Profile']].filter(Boolean);
   const name = asked || links[0][0];
-  nav.replaceChildren(...links.map(([r, t]) => (r === 'profile'
-    ? navItem({ href: '#/profile', icon: profileIcon(session.user), label: tabName(session.user.name), cls: 'n-profile profile-link', current: r === name })
-    : h('a', { href: `#/${r}`, 'aria-current': r === name && 'page' }, t))),
-    h('button', { type: 'button', class: 'nav-act mobile-only danger-text', onclick: async () => { await api('/api/admin/auth/logout', { method: 'POST' }); await start(); } }, 'Sign out'));
+  barPages = links.filter(([r]) => r !== 'profile').map(([r, t]) => ({ r, t, ic: PAGE_ICON[r], onBar: ON_BAR.includes(r) }));
+  for (const p of barPages) p.el = navItem({ href: `#/${p.r}`, icon: icon(p.ic), label: p.t, cls: 'n-page', current: p.r === name });
+  nav.replaceChildren(...barPages.map((p) => p.el),
+    navItem({ href: '#/profile', icon: profileIcon(session.user), label: tabName(session.user.name), cls: 'n-profile profile-link', current: name === 'profile' }),
+    h('button', { type: 'button', class: 'nav-act mobile-only danger-text', onclick: signOut }, 'Sign out'));
+  layoutBar();
   drawWho();
   drawDuty(!asked);
   try { await (Object.hasOwn(routes, name) ? routes[name] : routes[links[0][0]])(arg); }

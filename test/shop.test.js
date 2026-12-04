@@ -99,6 +99,30 @@ test('a new admin waits for approval, cannot do owner things, and loses access t
   assert.equal((await eve.get('/api/admin/items')).status, 401);
 });
 
+test('sign-up: country, county and the invisible human check are required', async () => {
+  const anon = browser(app.base);
+  const ok = { email: 'robot@example.com', name: 'Robot', password: PASS };
+  const full = await (async () => { const r = await anon.post('/api/auth/register', { ...ok, email: 'real@example.com' }); return r.status; })();
+  assert.equal(full, 202);
+  assert.equal((await anon.post('/api/auth/register', { ...ok, country: '', county: '' })).status, 400, 'no country');
+  assert.equal((await anon.post('/api/auth/register', { ...ok, country: 'Kenya', county: '' })).status, 400, 'no county');
+  assert.equal((await anon.post('/api/auth/register', { ...ok, country: 'Kenya', county: 'Atlantis' })).status, 400, 'made-up county');
+  assert.equal((await anon.post('/api/auth/register', { ...ok, country: 'Nowhere', county: 'X' })).status, 400, 'made-up country');
+  assert.equal((await anon.post('/api/auth/register', { ...ok, country: 'Kenya', county: 'Nairobi', human: null })).status, 400, 'no check at all');
+  const t = await (await fetch(`${app.base}/api/auth/human`)).json();
+  const bad = { token: t.token, answer: 'not-a-solution', touches: 4 };
+  assert.equal((await anon.post('/api/auth/register', { ...ok, country: 'Kenya', county: 'Nairobi', human: bad })).status, 400, 'wrong puzzle answer');
+  assert.equal((await anon.post('/api/auth/register', { ...ok, country: 'Kenya', county: 'Nairobi', human: { ...bad, token: `${t.token}x` } })).status, 400, 'forged ticket');
+  // A ticket works once; without real touches on the fields it is refused.
+  const { createHash } = await import('node:crypto');
+  const solve = (tok) => { for (let i = 0; ; i += 1) if (createHash('sha256').update(`${tok}:${i}`).digest()[0] === 0) return String(i); };
+  const t2 = await (await fetch(`${app.base}/api/auth/human`)).json();
+  const good = { token: t2.token, answer: solve(t2.token), touches: 4 };
+  assert.equal((await anon.post('/api/auth/register', { ...ok, country: 'Kenya', county: 'Nairobi', human: { ...good, touches: 0 } })).status, 400, 'no touches');
+  assert.equal((await anon.post('/api/auth/register', { ...ok, country: 'Kenya', county: 'Nairobi', human: good })).status, 202);
+  assert.equal((await anon.post('/api/auth/register', { ...ok, email: 'again@example.com', country: 'Kenya', county: 'Nairobi', human: good })).status, 429, 'a ticket cannot be used twice');
+});
+
 test('customers: no account discovery, weak passwords refused, guessing is locked out', async () => {
   ann = await client('ann');
   ben = await client('ben');
@@ -1091,6 +1115,24 @@ test('inventory link: SKU codes, sales queue and are sent once, stock comes back
   assert.equal((await ann.get('/api/admin/inventory')).status, 401);
   // The shop only ever signs in once while the token is good.
   assert.equal(inv.logins, 1);
+});
+
+test('delivery: an order that is not paid can never be packed, taken or handed over', async () => {
+  const { markReady, claim, handover } = await import('../src/delivery.js');
+  const id = await newItem({ stock: 2 });
+  const buyer = await client('unpaid');
+  const order = (await buy(buyer, id)).data;
+  const row = await one('SELECT id FROM orders WHERE ref = $1', [order.ref]);
+  assert.equal((await one('SELECT status, dispatch FROM orders WHERE id = $1', [row.id])).status, 'pending');
+  // Even if a stray row were pushed along the road by mistake, each step refuses while the order is not paid.
+  await app.db.query(`UPDATE orders SET dispatch = 'new' WHERE id = $1`, [row.id]);
+  assert.equal(await app.db.tx((db) => markReady(db, { id: row.id }, { id: 1, role: 'owner' })), false);
+  await app.db.query(`UPDATE orders SET dispatch = 'ready' WHERE id = $1`, [row.id]);
+  const me = await one(`INSERT INTO users (kind, role, email, name, password_hash, roles, located_at) VALUES ('staff','admin','rider@x.com','Rider One','x','{deliverer}', now()) RETURNING id`);
+  assert.ok((await claim(me.id, row.id)).error);
+  await app.db.query(`UPDATE orders SET dispatch = 'assigned', deliverer_id = $2, handler_id = $2, code_nonce = 'n' WHERE id = $1`, [row.id, me.id]);
+  assert.ok((await handover({ id: me.id, role: 'owner' }, row.id, '000000')).error);
+  assert.equal((await one('SELECT dispatch FROM orders WHERE id = $1', [row.id])).dispatch, 'assigned');
 });
 
 test('address: saved values come back with the user, long or odd values are refused, the place lookup validates', async () => {

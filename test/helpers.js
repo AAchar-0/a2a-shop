@@ -105,12 +105,22 @@ export async function start() {
 }
 
 // A tiny browser: remembers cookies and the CSRF token.
+// Sign-up needs a country, a county and the invisible human check; tests solve it the way a real page does.
+async function humanFields(base) {
+  const { createHash } = await import('node:crypto');
+  const t = await (await fetch(`${base}/api/auth/human`)).json();
+  for (let i = 0; ; i += 1) {
+    const d = createHash('sha256').update(`${t.token}:${i}`).digest();
+    if (d[0] === 0) return { country: 'Kenya', county: 'Nairobi', human: { token: t.token, answer: String(i), touches: 4 } };
+  }
+}
 export function browser(base) {
   const jar = new Map();
   const b = {
     csrf: '',
     jar,
     async req(method, path, { body, file, type = 'image/png', headers = {} } = {}) {
+      if (path === '/api/auth/register' && body && body.human === undefined) body = { ...(await humanFields(base)), ...body };
       const h = { origin: base, cookie: [...jar].map((c) => c.join('=')).join('; '), 'x-csrf-token': b.csrf, ...headers };
       if (body) h['content-type'] = 'application/json';
       if (file) h['content-type'] = type;

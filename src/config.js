@@ -56,6 +56,8 @@ export const config = {
   call: { turnUrls: (env.TURN_URL || '').split(',').map((s) => s.trim()).filter(Boolean), turnUser: env.TURN_USER || '', turnPass: env.TURN_PASS || '' },
   mail: { brevoKey: env.BREVO_API_KEY || '', from: env.MAIL_FROM || '' },
   // The inventory API (optional). All three must be set for the link to work.
+  // The invisible sign-up check (see human.js): puzzle size in bits (a multiple of 4) and how old a ticket must be.
+  human: { bits: env.NODE_ENV === 'test' ? 8 : 16, minMs: env.NODE_ENV === 'test' ? 0 : 3000 },
   inventory: { url: (env.INVENTORY_URL || '').replace(/\/+$/, ''), user: env.INVENTORY_USER || '', password: env.INVENTORY_PASSWORD || '' },
   mpesa: {
     env: mpesaEnv,
