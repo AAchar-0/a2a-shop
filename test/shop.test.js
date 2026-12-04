@@ -1036,6 +1036,63 @@ test('item deals: a supervisor lowers a price by percent or money, customers pay
   assert.equal((await buyer.get(`/api/items/${item}`)).data.sale, null, 'switched off');
 });
 
+test('inventory link: SKU codes, sales queue and are sent once, stock comes back from the inventory, a down inventory only delays', async () => {
+  const inv = app.inventory;
+  inv.set('BOOT-42', 5);
+  const id = await newItem({ stock: 1 });
+  const other = await newItem({ title: 'Second boots' });
+  // Linking: only letters, digits, dot, dash and underscore; one code belongs to one item.
+  assert.equal((await owner.put(`/api/admin/items/${id}/sku`, { sku: 'bad code!' })).status, 400);
+  assert.equal((await owner.put(`/api/admin/items/${id}/sku`, { sku: 'BOOT-42' })).status, 204);
+  assert.equal((await owner.put(`/api/admin/items/${other}/sku`, { sku: 'BOOT-42' })).status, 409);
+  assert.equal((await owner.get(`/api/admin/items/${id}`)).data.sku, 'BOOT-42');
+  // Pull: the inventory has 5, so the shop shows 5.
+  await app.syncInventory();
+  assert.equal((await one('SELECT stock FROM items WHERE id = $1', [id])).stock, 5);
+  // A paid order queues one sale for that SKU, with a reference that belongs to the order.
+  const { settlePaid } = await import('../src/orders.js');
+  const buyer = await client('invbuyer');
+  const order = (await buy(buyer, id)).data;
+  inv.down = true; // the inventory is down: the sale waits
+  await settlePaid((await one('SELECT id FROM orders WHERE ref = $1', [order.ref])).id);
+  await settlePaid((await one('SELECT id FROM orders WHERE ref = $1', [order.ref])).id); // paying twice queues nothing more
+  const queued = (await app.db.query('SELECT * FROM inventory_outbox')).rows;
+  assert.equal(queued.length, 1);
+  assert.equal(queued[0].reference, `a2a-${order.ref}`);
+  await app.syncInventory().catch(() => {}); // the job runner swallows this; the pull fails while it is down
+  assert.equal(inv.products.get('BOOT-42'), 5, 'nothing was sent while it was down');
+  assert.equal((await one('SELECT done_at FROM inventory_outbox')).done_at, null);
+  // While the sale waits, a pull must not push the shop's number back up (the stock is 4 here, the inventory still says 5).
+  await app.db.query(`UPDATE inventory_outbox SET next_try_at = now()`);
+  inv.down = false;
+  await app.syncInventory();
+  assert.equal(inv.products.get('BOOT-42'), 4, 'the sale arrived once');
+  assert.equal((await one('SELECT done_at IS NOT NULL AS done FROM inventory_outbox')).done, true);
+  await app.syncInventory(); // everything is quiet again
+  assert.equal(inv.products.get('BOOT-42'), 4);
+  assert.equal((await one('SELECT stock FROM items WHERE id = $1', [id])).stock, 4);
+  // The same reference sent twice changes nothing (the fake inventory, like the real one, applies it once).
+  await app.db.query(`UPDATE inventory_outbox SET done_at = NULL, next_try_at = now()`);
+  await app.syncInventory();
+  assert.equal(inv.products.get('BOOT-42'), 4);
+  // Someone restocks in the inventory: the shop number follows.
+  inv.set('BOOT-42', 9);
+  await app.syncInventory();
+  assert.equal((await one('SELECT stock FROM items WHERE id = $1', [id])).stock, 9);
+  // An unknown SKU is a problem for a person, not an endless retry.
+  await app.db.query(`INSERT INTO inventory_outbox (reference, sku, quantity) VALUES ('a2a-TEST404', 'NOPE', 1)`);
+  await app.syncInventory();
+  const stuck = await one(`SELECT id, failed_at, last_error FROM inventory_outbox WHERE reference = 'a2a-TEST404'`);
+  assert.ok(stuck.failed_at && /404/.test(stuck.last_error));
+  const status = (await owner.get('/api/admin/inventory')).data;
+  assert.equal(status.on, true);
+  assert.equal(status.failed.length, 1);
+  assert.equal((await owner.post(`/api/admin/inventory/${stuck.id}/retry`)).status, 204);
+  assert.equal((await ann.get('/api/admin/inventory')).status, 401);
+  // The shop only ever signs in once while the token is good.
+  assert.equal(inv.logins, 1);
+});
+
 test('address: saved values come back with the user, long or odd values are refused, the place lookup validates', async () => {
   const ann = await signUp('addie');
   const body = { country: 'Kenya', county: 'Nairobi', town: 'Kawangware', street: 'Mayers', house: 'B3, next to a petrol station' };

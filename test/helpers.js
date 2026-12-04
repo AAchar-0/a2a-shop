@@ -23,6 +23,46 @@ mpesa.server = http.createServer((req, res) => {
 });
 await new Promise((r) => mpesa.server.listen(0, r));
 
+// A FAKE inventory API (tests only). It behaves like the real one: each reference is applied once, too few in stock is 409,
+// and /api/sync/changes lists what changed since a cursor.
+const INV_PASSWORD = 'test-inventory-password-0123456789';
+const inventory = { server: null, products: new Map(), log: [], seq: 0, refs: new Map(), down: false, logins: 0, calls: [] };
+inventory.set = (sku, quantity) => { inventory.products.set(sku, quantity); inventory.log.push({ sku, quantity, seq: (inventory.seq += 1) }); };
+inventory.server = http.createServer((req, res) => {
+  let body = '';
+  req.on('data', (c) => (body += c));
+  req.on('end', () => {
+    const send = (s, d) => { res.writeHead(s, { 'content-type': 'application/json' }); res.end(JSON.stringify(d)); };
+    const url = new URL(req.url, 'http://x');
+    if (url.pathname === '/api/auth/login') {
+      const b = JSON.parse(body);
+      if (b.username !== 'shop-service' || b.password !== INV_PASSWORD) return send(401, { title: 'Unauthorized' });
+      inventory.logins += 1;
+      return send(200, { token: 'inv-token', tokenType: 'Bearer', expiresInSeconds: 3600 });
+    }
+    if (req.headers.authorization !== 'Bearer inv-token') return send(401, { title: 'Unauthorized' });
+    if (inventory.down) return send(503, { title: 'Down' });
+    inventory.calls.push(`${req.method} ${url.pathname}`);
+    if (url.pathname === '/api/sync/movements') {
+      const m = JSON.parse(body);
+      if (!inventory.products.has(m.sku)) return send(404, { title: 'Not found', detail: `No product with SKU ${m.sku}` });
+      if (inventory.refs.has(m.reference)) return send(201, { resultingQuantity: inventory.products.get(m.sku), reference: m.reference });
+      const left = inventory.products.get(m.sku) - m.quantity;
+      if (left < 0) return send(409, { title: 'Conflict', detail: `Not enough stock for ${m.sku}` });
+      inventory.refs.set(m.reference, m);
+      inventory.set(m.sku, left);
+      return send(201, { resultingQuantity: left, reference: m.reference });
+    }
+    if (url.pathname === '/api/sync/changes') {
+      const after = Number((url.searchParams.get('after') || '0_0').split('_')[1] || 0);
+      const items = inventory.log.filter((c) => c.seq > after).slice(0, Number(url.searchParams.get('size')) || 100);
+      return send(200, { items: items.map(({ sku, quantity }) => ({ sku, quantity })), next: items.length ? `2026-01-01T00:00:00Z_${items.at(-1).seq}` : (url.searchParams.get('after') || '') });
+    }
+    return send(404, {});
+  });
+});
+await new Promise((r) => inventory.server.listen(0, r));
+
 // The tests ERASE their database, so they only ever use one whose name ends in "_test".
 let testUrl = process.env.TEST_DATABASE_URL;
 if (!testUrl) {
@@ -40,12 +80,14 @@ Object.assign(process.env, {
   RATES_URL: `http://127.0.0.1:${mpesa.server.address().port}/rates`,
   MPESA_CONSUMER_KEY: 'k', MPESA_CONSUMER_SECRET: 's', MPESA_SHORTCODE: '174379', MPESA_PASSKEY: 'p',
   MPESA_CALLBACK_SECRET: 'test-callback-secret-0123456789',
+  INVENTORY_URL: `http://127.0.0.1:${inventory.server.address().port}`, INVENTORY_USER: 'shop-service', INVENTORY_PASSWORD: INV_PASSWORD,
 });
 
 const { config } = await import('../src/config.js');
 const db = await import('../src/db.js');
 const { createApp } = await import('../src/app.js');
 const events = await import('../src/events.js');
+const inventoryLink = await import('../src/inventory.js');
 const crypto = await import('../src/security/crypto.js');
 
 export async function start() {
@@ -57,8 +99,8 @@ export async function start() {
   const base = `http://127.0.0.1:${server.address().port}`;
   config.publicUrl = base;
   return {
-    base, db, mpesa, crypto, config,
-    async stop() { await events.stopListener(); server.closeAllConnections(); server.close(); mpesa.server.close(); await db.pool.end(); },
+    base, db, mpesa, crypto, config, inventory, syncInventory: inventoryLink.syncInventory,
+    async stop() { await events.stopListener(); server.closeAllConnections(); server.close(); mpesa.server.close(); inventory.server.close(); await db.pool.end(); },
   };
 }
 

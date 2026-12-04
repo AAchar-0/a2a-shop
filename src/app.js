@@ -10,6 +10,7 @@ import { admin } from './routes/admin.js';
 import { delivery } from './routes/delivery.js';
 import { offers } from './routes/offers.js';
 import { deals } from './routes/deals.js';
+import { inventory } from './routes/inventory.js';
 import { assistant } from './routes/assistant.js';
 
 export function createApp() {
@@ -36,7 +37,7 @@ export function createApp() {
     if (req.path.startsWith('/api/')) res.set('Cache-Control', 'no-store');
     next();
   });
-  app.use(accounts, shop, assistant, delivery, offers, deals, admin);
+  app.use(accounts, shop, assistant, delivery, offers, deals, inventory, admin);
 
   app.use((req, res) => res.status(404).json({ error: 'Not found' }));
   // Errors: say what the visitor needs to know; keep internal details in the server log only.

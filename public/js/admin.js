@@ -153,7 +153,7 @@ async function items() {
       h('a', { class: 'grow', href: `#/item/${i.id}` }, i.title), h('a', { class: 'button ghost', href: `#/item/${i.id}` }, 'Edit'),
       !i.photos && h('span', { class: 'tag urgent' }, 'needs a photo'), i.deliveryMode === 'online' && h('span', { class: 'tag' }, 'online'),
       h('span', {}, `${money(i.price)}${i.currency === 'KES' ? '' : ` (set as ${foreign(i.amount, i.currency)})`} · ${i.category} · qty ${i.stock}${i.reserved ? ` (${i.reserved} being paid)` : ''} · ${i.photos} photo${i.photos === 1 ? '' : 's'}`),
-      h('span', { class: `tag ${i.status}` }, i.status), i.stock === 0 && h('span', { class: 'tag urgent' }, 'sold out: add quantity and publish'), i.ratings > 0 && h('span', {}, stars(i.rating), ` (${i.ratings})${i.hideRating ? ' hidden in shop' : ''}`), i.waiting && h('span', { class: 'tag' }, 'changes waiting'))));
+      h('span', { class: `tag ${i.status}` }, i.status), i.stock === 0 && h('span', { class: 'tag urgent' }, 'sold out: add quantity and publish'), i.ratings > 0 && h('span', {}, stars(i.rating), ` (${i.ratings})${i.hideRating ? ' hidden in shop' : ''}`), i.sku && h('span', { class: 'tag' }, `SKU ${i.sku}`), i.waiting && h('span', { class: 'tag' }, 'changes waiting'))));
     more.replaceChildren(rows.length === 50 ? act('Show more', () => load(rows.at(-1).id)) : '');
   }
   show(h('h1', {}, 'Items'), h('div', { class: 'row' }, h('input', { class: 'grow', type: 'search', placeholder: 'Search titles', 'aria-label': 'Search titles',
@@ -245,12 +245,32 @@ async function item(arg) {
       await api(`/api/admin/items/${arg}/rating`, { method: 'POST', body: { hidden: !data.hideRating } });
       toast(data.hideRating ? 'Rating is now shown' : 'Rating is now hidden'); await route();
     }, 'second'));
-  show(h('h1', {}, isNew ? 'New item' : 'Edit item'), notice, soldNote, ratingNote, h('div', { class: 'two' },
+  const skuForm = !isNew && !session.user.viewOnly && h('div', { class: 'panel' }, h('h2', {}, 'Inventory link'),
+    h('p', { class: 'muted' }, 'Type this item\'s code from your inventory (its SKU) to link it. Once linked, the inventory decides how many are in stock, and every paid order takes one out of it. Leave it empty if the inventory does not track this item.'),
+    form(field('Inventory code (SKU)', 'sku', { maxlength: '40', value: data.sku || '' }), 'Save code', async (f) => {
+      await api(`/api/admin/items/${arg}/sku`, { method: 'PUT', body: { sku: f.sku.trim() } });
+    }, { lock: true, editLabel: 'Edit code' }));
+  show(h('h1', {}, isNew ? 'New item' : 'Edit item'), notice, soldNote, ratingNote, skuForm, h('div', { class: 'two' },
     h('div', { class: 'panel' }, details, !isNew && h('p', {}, act('Remove item from shop', async () => {
       if (!confirm('Remove this item?')) return;
       await api(`/api/admin/items/${arg}`, { method: 'DELETE' }); go('#/items');
     }, 'danger'))),
     !isNew && h('div', {}, h('h2', {}, `Photos (${data.images.length} of 15)`), data.images.length < 15 && h('div', { class: 'panel' }, note, h('p', {}, picker), progress), h('p'), photos)));
+}
+
+// The link with the inventory: is it on, what waits to be sent, and what needs a person.
+async function inventoryPage() {
+  if (!isOwner()) return go('#/items');
+  const s = await api('/api/admin/inventory');
+  show(h('h1', {}, 'Inventory link'),
+    h('div', { class: 'panel narrow' },
+      h('p', {}, s.on ? 'The link is on.' : 'The link is off. Set INVENTORY_URL, INVENTORY_USER and INVENTORY_PASSWORD in the shop\'s settings to turn it on.'),
+      s.on && h('p', { class: 'muted' }, `Last successful sync: ${s.lastOk ? when(s.lastOk) : 'not yet'}. Sales waiting to be sent: ${s.waiting}.`)),
+    h('h2', {}, `Needs a person (${s.failed.length})`),
+    s.failed.length ? h('ul', { class: 'list' }, s.failed.map((f) => h('li', {},
+      h('div', { class: 'row' }, h('strong', { class: 'grow' }, `${f.sku} · ${f.reference}`),
+        act('Try again', async () => { await api(`/api/admin/inventory/${f.id}/retry`, { method: 'POST' }); go('#/inventory'); }, 'second')),
+      h('div', { class: 'muted' }, f.error || '')))) : h('p', { class: 'muted' }, 'Nothing is stuck.'));
 }
 
 async function categories() {
@@ -681,7 +701,7 @@ async function activity() {
   show(h('h1', {}, 'Recent activity'), h('ul', { class: 'list' }, rows.map((a) => h('li', {}, `${when(a.at)} · ${a.actor || 'unknown'} · ${a.action} ${a.target} · ${a.ip}`))));
 }
 
-const routes = { items, item, categories, offers: offersPage, deals: dealsPage, orders, chats, chat, deliveries, tracking, profile, team, performance, activity };
+const routes = { items, item, categories, offers: offersPage, deals: dealsPage, inventory: inventoryPage, orders, chats, chat, deliveries, tracking, profile, team, performance, activity };
 async function route() {
   onLive = () => {};
   clearInterval(timer);
@@ -694,7 +714,7 @@ async function route() {
   if (!me.user) return start();
   session.user = me.user;
   banner.hidden = !me.user.viewOnly;
-  const links = [can('items') && ['items', 'Items'], isOwner() && ['categories', 'Categories'], isOwner() && ['offers', 'Offers'], (can('items') || isSupervisor()) && ['deals', 'Deals'], can('delivery', 'payments') && ['orders', 'Orders'], can('chats') && ['chats', 'Chats'], isCourier() && ['deliveries', 'Deliveries'], (isOwner() || isSupervisor()) && ['tracking', 'Tracking'],
+  const links = [can('items') && ['items', 'Items'], isOwner() && ['categories', 'Categories'], isOwner() && ['offers', 'Offers'], isOwner() && ['inventory', 'Inventory'], (can('items') || isSupervisor()) && ['deals', 'Deals'], can('delivery', 'payments') && ['orders', 'Orders'], can('chats') && ['chats', 'Chats'], isCourier() && ['deliveries', 'Deliveries'], (isOwner() || isSupervisor()) && ['tracking', 'Tracking'],
     ...(isOwner() ? [['team', 'Admins'], ['performance', 'Performance'], ['activity', 'Activity']] : []), ['profile', 'Profile']].filter(Boolean);
   const name = asked || links[0][0];
   nav.replaceChildren(...links.map(([r, t]) => (r === 'profile'

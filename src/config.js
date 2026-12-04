@@ -55,6 +55,8 @@ export const config = {
   // TURN_URL may hold several addresses separated by commas, for example turn:turn.example.com:3478,turns:turn.example.com:5349
   call: { turnUrls: (env.TURN_URL || '').split(',').map((s) => s.trim()).filter(Boolean), turnUser: env.TURN_USER || '', turnPass: env.TURN_PASS || '' },
   mail: { brevoKey: env.BREVO_API_KEY || '', from: env.MAIL_FROM || '' },
+  // The inventory API (optional). All three must be set for the link to work.
+  inventory: { url: (env.INVENTORY_URL || '').replace(/\/+$/, ''), user: env.INVENTORY_USER || '', password: env.INVENTORY_PASSWORD || '' },
   mpesa: {
     env: mpesaEnv,
     baseUrl: mpesaBase,

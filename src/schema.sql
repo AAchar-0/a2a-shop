@@ -390,3 +390,27 @@ CREATE TABLE IF NOT EXISTS item_deals (
   CHECK ((percent IS NULL) <> (off_kes IS NULL))
 );
 CREATE INDEX IF NOT EXISTS orders_offer ON orders (user_id, offer_id) WHERE offer_id IS NOT NULL;
+
+-- The link with the inventory API: an item's SKU, the queue of sales still to be sent, and where the "what changed" reading stopped.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'items' AND column_name = 'sku') THEN
+    ALTER TABLE items ADD COLUMN sku text;
+  END IF;
+END $$;
+CREATE UNIQUE INDEX IF NOT EXISTS items_sku ON items (sku) WHERE sku IS NOT NULL;
+CREATE TABLE IF NOT EXISTS inventory_outbox (
+  id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  reference   text NOT NULL UNIQUE,            -- sent to the inventory so a repeat is applied only once
+  sku         text NOT NULL,
+  quantity    int  NOT NULL CHECK (quantity > 0),
+  tries       int  NOT NULL DEFAULT 0,
+  next_try_at timestamptz NOT NULL DEFAULT now(),
+  last_error  text,
+  done_at     timestamptz,
+  failed_at   timestamptz,
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS inventory_outbox_due ON inventory_outbox (next_try_at) WHERE done_at IS NULL AND failed_at IS NULL;
+CREATE INDEX IF NOT EXISTS inventory_outbox_sku ON inventory_outbox (sku) WHERE done_at IS NULL AND failed_at IS NULL;
+CREATE TABLE IF NOT EXISTS inventory_sync (key text PRIMARY KEY, value text NOT NULL);

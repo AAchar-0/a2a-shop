@@ -174,6 +174,8 @@ async function settleOne(db, orderId, receipt) {
             sold_out_at = CASE WHEN stock - 1 = 0 THEN now() ELSE sold_out_at END WHERE id = $1`,
     [item.id, order.holds_stock ? 1 : 0]);
   await db.query(`UPDATE orders SET status = 'paid', holds_stock = false, receipt = coalesce($2, receipt), paid_at = now(), note = '' WHERE id = $1`, [order.id, receipt]);
+  // An item linked to the inventory: queue the sale in the same step (so it can never be lost), to be sent by the inventory job.
+  await db.query(`INSERT INTO inventory_outbox (reference, sku, quantity) SELECT $2, sku, 1 FROM items WHERE id = $1 AND sku IS NOT NULL ON CONFLICT (reference) DO NOTHING`, [item.id, `a2a-${order.ref}`]);
   await postMessage(db, { clientId: order.user_id, fromStaff: true, itemId: item.id, body: `Payment received for "${item.title}" (order ${order.ref}). ${order.delivery_mode === 'online' ? 'We will send it to you here in chat.' : 'We will arrange delivery with you here.'}` });
   await db.query('DELETE FROM cart_items WHERE user_id = $1 AND item_id = $2', [order.user_id, order.item_id]);
   if (order.delivery_mode === 'physical') await enterDispatch(db, order.id); // goes to the admin of its sector
