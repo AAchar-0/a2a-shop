@@ -50,6 +50,11 @@ export async function startAssistant() {
   // Always visible under the cat, even after the speech bubble has gone.
   const hint = h('button', { type: 'button', class: 'assistant-hint', onclick: () => open(true) }, "Can't find what you're looking for? Let me help");
   window.addEventListener('hashchange', () => { panel.hidden = true; setAskShown(false); }); // out of the way on a new page
+  // Tapping anywhere outside the assistant closes it, not only its Close button. (Its own button, the cat and the phone tab open it.)
+  document.addEventListener('click', (e) => {
+    if (panel.hidden || e.target.closest('.assistant, #tabbar')) return;
+    open(false);
+  });
   bubble.textContent = state.offHours ? 'It is off hours. I can help you: ask the assistant.' : 'Ask the assistant for help';
   document.body.append(h('div', { class: 'assistant' }, panel, bubble, cat, hint));
   setAskTab(() => open(panel.hidden)); // on phones the cat lives in the bottom bar

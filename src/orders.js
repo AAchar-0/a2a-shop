@@ -9,6 +9,7 @@ import { publish } from './events.js';
 import { giveTurn } from './turns.js';
 import { enterDispatch } from './delivery.js';
 import { priceItems, SALE_SQL } from './offers.js';
+import { ensureInStock } from './inventory.js';
 
 export const VISIBLE = (a = 'i') => `${a}.status = 'published' AND (${a}.sold_out_at IS NULL OR ${a}.sold_out_at > now() - make_interval(days => ${Number(config.soldOutDays)}))`;
 
@@ -32,6 +33,7 @@ export async function postMessage(db, { clientId, senderId = null, fromStaff, bo
 }
 
 export async function createOrder(user, { itemId, phone, delivery, location, expected }) {
+  await ensureInStock([itemId]); // the inventory must confirm the stock before anything is reserved or charged
   // 1) Reserve one unit.
   const order = await tx(async (db) => {
     await db.query('SELECT pg_advisory_xact_lock(727002, $1)', [user.id % 2147483647]);
@@ -73,6 +75,7 @@ export async function createOrder(user, { itemId, phone, delivery, location, exp
 // the M-Pesa payment (its ref is the one Safaricom calls back, and it holds the receipt), and the group is always
 // settled, closed or sent for review together.
 export async function createBatch(user, { itemIds, phone, delivery, location, expected }) {
+  await ensureInStock([...new Set(itemIds)]);
   const orders = await tx(async (db) => {
     await db.query('SELECT pg_advisory_xact_lock(727002, $1)', [user.id % 2147483647]);
     const ids = [...new Set(itemIds)].sort((a, b) => a - b); // a fixed order prevents deadlocks

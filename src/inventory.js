@@ -7,6 +7,7 @@
 // The link is off unless INVENTORY_URL, INVENTORY_USER and INVENTORY_PASSWORD are all set (and the address is https).
 import { query, one, many } from './db.js';
 import { config } from './config.js';
+import { HttpError } from './security/validate.js';
 
 const cfg = config.inventory;
 const safeUrl = /^https:\/\//.test(cfg.url) || (!config.production && /^http:\/\/(localhost|127\.0\.0\.1)[:/]/.test(`${cfg.url}/`));
@@ -33,6 +34,23 @@ async function call(path, { method = 'GET', body, again = true } = {}) {
   });
   if (res.status === 401 && again) { session.token = null; return call(path, { method, body, again: false }); }
   return { status: res.status, data: await res.json().catch(() => ({})) };
+}
+
+// Before a payment prompt is sent, ask the inventory live whether the items are in stock. If it says no, or cannot be reached,
+// the order is refused: the shop never takes money for something the inventory cannot confirm. Items without a SKU are not checked.
+export async function ensureInStock(itemIds) {
+  if (!inventoryOn()) return;
+  const skus = (await many('SELECT sku, title FROM items WHERE id = ANY($1::bigint[]) AND sku IS NOT NULL', [itemIds]));
+  for (const { sku, title } of skus) {
+    let res;
+    try { res = await call(`/api/sync/stock/${encodeURIComponent(sku)}`); }
+    catch (e) { console.error(`inventory stock check: ${e.message}`); throw new HttpError(503, 'We cannot confirm stock right now. Please try again in a minute.'); }
+    if (res.status === 404) throw new HttpError(409, `Sorry, "${title}" is not available right now.`);
+    if (res.status !== 200 || !Number.isInteger(res.data?.quantity)) throw new HttpError(503, 'We cannot confirm stock right now. Please try again in a minute.');
+    // Sales that were paid but not yet sent to the inventory are still in its number.
+    const waiting = (await one(`SELECT coalesce(sum(quantity), 0)::int AS n FROM inventory_outbox WHERE sku = $1 AND done_at IS NULL AND failed_at IS NULL`, [sku])).n;
+    if (res.data.quantity - waiting < 1) throw new HttpError(409, `Sorry, "${title}" is out of stock`);
+  }
 }
 
 // The queue is claimed 5 minutes at a time ("SKIP LOCKED"), so several servers can share it without sending a sale twice.

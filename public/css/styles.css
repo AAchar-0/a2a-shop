@@ -324,11 +324,12 @@ html.has-bar .assistant-bubble{display:none}
 
 /* Admin header on large screens: brand on the left, then a two-row grid of icon buttons in the right half. */
 @media(min-width:901px){
-  .bar.agrid{display:grid;grid-template-columns:1fr repeat(var(--c,6),4.4rem);grid-template-rows:auto auto;align-items:stretch;gap:0;padding-block:.3rem}
+  .bar.agrid{display:grid;grid-template-columns:1fr repeat(var(--c,1),4.4rem);grid-template-rows:auto auto;align-items:stretch;gap:0;padding-block:.3rem}
   .bar.agrid .brand{grid-row:1/3;grid-column:1;align-self:center;margin-right:0}
   .bar.agrid .rowline{display:block;grid-row:1;grid-column:2/-1;align-self:end;height:0;border-bottom:1px solid var(--line)}
   .bar.agrid .nav-item,.bar.agrid>[data-theme-toggle]{width:4.4rem;box-sizing:border-box;padding:.3rem 0;justify-content:flex-start;align-items:center}
   .bar.agrid .nav-item .nav-label{max-width:4.2rem;font-size:.62rem}
+  html:not(.signed-in) .bar.agrid .rowline{display:none}
   .bar.agrid .more-btn{display:flex}
   .bar.agrid .in-more{display:none!important}
   .more-panel:not([hidden]){display:block;position:absolute;top:100%;right:.5rem;margin-top:.35rem;z-index:7;width:14rem;max-height:calc(100vh - 6rem);overflow-y:auto;padding:.4rem;background:var(--bg);border:1px solid var(--line);border-radius:14px}
@@ -337,3 +338,6 @@ html.has-bar .assistant-bubble{display:none}
 }
 
 button,.button{transition:translate .15s ease-out}
+
+/* Before sign-in the theme button sits at the top right on phones too, after the menu button. */
+@media(max-width:900px){html:not(.signed-in) .bar>[data-theme-toggle]{display:inline-flex;order:99}}

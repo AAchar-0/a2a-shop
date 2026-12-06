@@ -128,6 +128,9 @@ admin.put('/api/admin/items/:id', needs('items'), async (req, res) => {
   const i = { ...itemInput(req.body), ...await priceInput(req.body) };
   const version = v.int(req.body.version, 'version', 1, 1e9);
   await ensureCategory(i.categoryId);
+  // Stock of an item linked to the inventory comes from the inventory only.
+  const linked = await one('SELECT sku, stock FROM items WHERE id = $1', [itemId]);
+  if (linked?.sku && i.stock !== linked.stock) throw new v.HttpError(409, 'The stock of this item comes from the inventory. Change it there.');
   if (req.user.view_only) {
     const item = await one('SELECT status, stock, created_by FROM items WHERE id = $1', [itemId]);
     if (!item || item.status === 'removed') throw new v.HttpError(404, 'Item not found');

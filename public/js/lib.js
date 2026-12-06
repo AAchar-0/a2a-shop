@@ -50,7 +50,13 @@ export function icon(name) {
   return svg;
 }
 
-export const session = { csrf: '', user: null };
+// "signed-in" on the page lets the stylesheet show the right header before and after sign-in.
+let currentUser = null;
+export const session = {
+  csrf: '',
+  get user() { return currentUser; },
+  set user(u) { currentUser = u; document.documentElement.classList.toggle('signed-in', Boolean(u)); },
+};
 
 // The bar fixed at the bottom of phone screens. Each tab: { label, icon, href | onclick, badge, match(hash) }.
 // The Ask AI tab is added in third place by the assistant when it is switched on.

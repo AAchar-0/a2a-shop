@@ -1010,6 +1010,41 @@ test('calls: only the customer and the deliverer of an order on its way, set-up 
   assert.equal((await cal.post(base, { kind: 'hangup', payload: {} })).status, 409, 'no calls after delivery');
 });
 
+test('staff calls: only the main admin and supervisors start them, staff can answer, customers are never reachable', async () => {
+  await app.db.query('DELETE FROM rate_limits');
+  const staffer = async (email, name, roles) => {
+    await browser(app.base).post('/api/admin/auth/request', { email, name, password: PASS });
+    const { id } = await one('SELECT id FROM users WHERE email = $1', [email]);
+    await confirm(email);
+    await owner.post(`/api/admin/staff/${id}/approve`);
+    const b = browser(app.base);
+    await enrol(b, email);
+    assert.equal((await owner.put(`/api/admin/staff/${id}/roles`, { roles, sectors: [] })).status, 204);
+    return { b, id };
+  };
+  const rae = await staffer('rae.calls@example.com', 'Rae Runner', ['deliverer']);
+  const sol = await staffer('sol.calls@example.com', 'Sol Super', ['supervisor']);
+  const peer = await staffer('pat.calls@example.com', 'Pat Peer', ['items']);
+  const customer = await client('callcust');
+  const custId = (await one(`SELECT id FROM users WHERE email = 'callcust@example.com'`)).id;
+  const me = (await owner.get('/api/admin/me')).data.user;
+  // The main admin starts a call; the person gets an alert that opens the answering page, and can answer.
+  assert.equal((await owner.post(`/api/admin/staff/${rae.id}/call`, { kind: 'offer', payload: { call: 'o1', sdp: 'v=0' } })).status, 204);
+  const alert = await one(`SELECT title, link FROM notifications WHERE user_id = $1 ORDER BY id DESC LIMIT 1`, [rae.id]);
+  assert.match(alert.title, /is calling you/);
+  assert.equal(alert.link, `#/call/${me.id}`);
+  assert.equal((await rae.b.get(`/api/admin/staff/${me.id}/call?after=0`)).data.signals[0].kind, 'offer');
+  assert.equal((await rae.b.post(`/api/admin/staff/${me.id}/call`, { kind: 'answer', payload: { call: 'o1', sdp: 'v=0' } })).status, 204);
+  // A supervisor can call too. Two ordinary staff cannot call each other, and the callee cannot start a call back.
+  assert.equal((await sol.b.post(`/api/admin/staff/${peer.id}/call`, { kind: 'offer', payload: { call: 's1' } })).status, 204);
+  assert.equal((await peer.b.post(`/api/admin/staff/${rae.id}/call`, { kind: 'offer', payload: { call: 'p1' } })).status, 403);
+  assert.equal((await peer.b.post(`/api/admin/staff/${sol.id}/call`, { kind: 'offer', payload: { call: 'p2' } })).status, 403, 'answering is allowed, starting is not');
+  // Customers cannot be called from here, and a customer cannot use the staff doors.
+  assert.equal((await owner.post(`/api/admin/staff/${custId}/call`, { kind: 'offer', payload: { call: 'c1' } })).status, 404);
+  assert.ok([401, 403].includes((await customer.post(`/api/admin/staff/${rae.id}/call`, { kind: 'offer', payload: { call: 'c2' } })).status));
+  assert.equal((await owner.post(`/api/admin/staff/${me.id}/call`, { kind: 'offer', payload: { call: 'self' } })).status, 404, 'not yourself');
+});
+
 test('location: typed places can be looked up, and the customer can change the location until the deliverer collects the order', async () => {
   await app.db.query('DELETE FROM rate_limits');
   const cat = (await app.db.query('SELECT id FROM categories ORDER BY id LIMIT 1')).rows[0].id;
@@ -1099,6 +1134,17 @@ test('inventory link: SKU codes, sales queue and are sent once, stock comes back
   await app.db.query(`UPDATE inventory_outbox SET done_at = NULL, next_try_at = now()`);
   await app.syncInventory();
   assert.equal(inv.products.get('BOOT-42'), 4);
+  // The shop asks the inventory before it takes a payment: down means no sale, empty there means no sale.
+  const buyer2 = await client('invbuyer2');
+  inv.down = true;
+  assert.equal((await buy(buyer2, id)).status, 503);
+  inv.down = false;
+  inv.set('BOOT-42', 0);
+  assert.equal((await buy(buyer2, id)).status, 409);
+  inv.set('BOOT-42', 4);
+  // The stock of a linked item cannot be typed over in the shop.
+  const detail = (await owner.get(`/api/admin/items/${id}`)).data;
+  assert.equal((await owner.put(`/api/admin/items/${id}`, { ...detail, stock: 99 })).status, 409);
   // Someone restocks in the inventory: the shop number follows.
   inv.set('BOOT-42', 9);
   await app.syncInventory();

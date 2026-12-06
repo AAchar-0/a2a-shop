@@ -226,12 +226,13 @@ const callApi = (path, auth, find) => {
     res.json({ signals: rows.map((r) => ({ id: r.id, kind: r.kind, payload: JSON.parse(r.payload) })) });
   });
   delivery.post(path, ...auth, limit('call-send', 200, 60), async (req, res) => {
-    const { me, other, orderId, ref } = await find(req);
+    const { me, other, orderId, ref, ring } = await find(req);
     if (!KINDS.includes(req.body.kind)) throw new v.HttpError(400, 'Unknown call message');
     const payload = JSON.stringify(req.body.payload && typeof req.body.payload === 'object' ? req.body.payload : {});
     if (payload.length > 8000) throw new v.HttpError(400, 'That call message is too large');
     await query('INSERT INTO call_signals (order_id, from_user, to_user, kind, payload) VALUES ($1, $2, $3, $4, $5)', [orderId, me.id, other, req.body.kind, payload]);
-    if (req.body.kind === 'offer' && ref) await notify({ query }, other, 'Your deliverer is calling', 'Open your order to answer the call.', `#/track/${ref}`);
+    if (req.body.kind === 'offer' && ring) await notify({ query }, other, ring.title, ring.body, ring.link);
+    else if (req.body.kind === 'offer' && ref) await notify({ query }, other, 'Your deliverer is calling', 'Open your order to answer the call.', `#/track/${ref}`);
     if (Math.random() < 0.02) await query(`DELETE FROM call_signals WHERE created_at < now() - interval '10 minutes'`);
     res.sendStatus(204);
   });
@@ -244,6 +245,17 @@ callApi('/api/orders/:ref/call', [client], async (req) => {
 callApi('/api/admin/courier/orders/:id/call', courier, async (req) => {
   const o = await callSides('id = $1 AND deliverer_id = $2', [v.id(req.params.id), req.user.id]);
   return { me: req.user, other: o.clientId, orderId: o.id, ref: o.ref };
+});
+
+// Staff calls: the main admin and supervisors can call any active staff member (never a customer), and that person can answer.
+// Only they can START a call; everyone else can only answer. The call goes through the shop like all the others.
+const leads = (u) => u.role === 'owner' || (u.roles || []).includes('supervisor');
+callApi('/api/admin/staff/:id/call', [staff], async (req) => {
+  const other = await one(`SELECT id, role, roles FROM users WHERE id = $1 AND kind = 'staff' AND status = 'active'`, [v.id(req.params.id)]);
+  if (!other || String(other.id) === String(req.user.id)) throw new v.HttpError(404, 'That person is not available.');
+  if (!leads(req.user) && !leads(other)) throw new v.HttpError(403, 'Only the main admin and supervisors can call admins.');
+  if (req.method === 'POST' && req.body?.kind === 'offer' && !leads(req.user)) throw new v.HttpError(403, 'Only the main admin and supervisors can start a call.');
+  return { me: req.user, other: other.id, orderId: null, ref: null, ring: { title: `${req.user.name} is calling you`, body: 'Open this to answer the call.', link: `#/call/${req.user.id}` } };
 });
 
 const jobOrder = async (userId, id) => {

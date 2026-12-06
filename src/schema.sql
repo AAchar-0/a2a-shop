@@ -376,6 +376,8 @@ CREATE TABLE IF NOT EXISTS call_signals (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS call_signals_to ON call_signals (to_user, id);
+-- Calls between staff belong to no order.
+ALTER TABLE call_signals ALTER COLUMN order_id DROP NOT NULL;
 -- Item deals: one supervisor-made price cut per item, either a percentage or a fixed amount of money off.
 CREATE TABLE IF NOT EXISTS item_deals (
   id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,

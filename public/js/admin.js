@@ -237,7 +237,8 @@ async function item(arg) {
     isNew && [h('label', { for: 'photos' }, 'Photos (at least one is required)'), first],
     field('Mode of delivery', 'deliveryMode', { tag: 'select', options: [['physical', 'Physical (we deliver it)'], ['online', 'Online (a website, file or service)']], value: data.deliveryMode || 'physical',
       hint: 'For online items, customers are not asked for delivery details.' }),
-    field('Quantity', 'stock', { type: 'number', required: true, min: '0', value: data.stock }),
+    field('Quantity', 'stock', data.sku ? { type: 'number', required: true, min: '0', value: data.stock, readonly: true, hint: 'This item is linked to the inventory, so its stock comes from there. Change it in the inventory.' }
+      : { type: 'number', required: true, min: '0', value: data.stock }),
     field('Visibility', 'status', { tag: 'select', options: [['draft', 'Draft (hidden)'], ['published', 'Published (customers see it)']], value: data.status === 'published' ? 'published' : 'draft' }),
   ], isNew ? 'Create item' : 'Save changes', async (f) => {
     const body = { ...f, categoryId: Number(f.categoryId), price: Number(f.price), stock: Number(f.stock), version: data.version };
@@ -476,10 +477,13 @@ async function deliveries() {
 
 // ---- Supervisors and the main admin: where deliverers are and what state every order is in ----
 async function tracking() {
+  const callBoxes = new Map(); // kept between redraws so the page refreshing never cuts a call
+  const callFor = (c) => { if (!callBoxes.has(c.id)) callBoxes.set(c.id, callRow(`/api/admin/staff/${c.id}/call`, `Call ${c.name}`)); return callBoxes.get(c.id); };
   const draw = async () => {
     const t = await api('/api/admin/tracking');
     const court = h('ul', { class: 'list' }, t.couriers.length ? t.couriers.map((c) => h('li', {},
       h('div', { class: 'row' }, h('strong', { class: 'grow' }, c.name), h('span', { class: 'tag' }, c.onDuty ? 'Location on' : 'Offline'), h('span', { class: 'muted' }, `${c.jobs} carrying`)),
+      callFor(c),
       c.onDuty && c.lat !== null ? [h('div', { class: 'muted' }, `Updated ${ago(c.locatedAt)}`), locationLinks(c.lat, c.lon),
         h('details', { ontoggle: (e) => { if (e.target.open && !e.target.dataset.done) { e.target.dataset.done = '1'; e.target.append(mapBox(c.lat, c.lon)); } } }, h('summary', {}, 'Show on a map'))]
         : h('div', { class: 'muted' }, c.locatedAt ? `Last seen ${ago(c.locatedAt)}` : 'Has not been on duty yet')))
@@ -674,6 +678,7 @@ async function team() {
   // Each row shows only the name, email and status. Everything else opens when the row's "Manage" is pressed.
   show(h('h1', {}, 'Admins'), h('p', { class: 'muted' }, 'Approve only people you know. Check the email with them first. Leave all roles unticked to give an admin every role.'), h('ul', { class: 'list' }, rows.map((s) => h('li', {}, h('div', { class: 'row' },
     avatar(s.id), h('span', { class: 'grow' }, `${s.name} · ${s.email}`), h('span', { class: `tag ${s.status}` }, `${s.role} · ${s.status}`)),
+    s.status === 'active' && String(s.id) !== String(session.user.id) && callRow(`/api/admin/staff/${s.id}/call`, `Call ${s.name}`),
     s.role === 'admin' && s.status !== 'removed' && h('details', { open: s.status === 'pending' }, h('summary', {}, s.status === 'pending' ? 'Approve or remove' : 'Manage this admin'), h('div', { class: 'row' },
     s.status !== 'pending' && h('span', { class: 'tag' }, s.viewOnly ? 'view only' : 'publishing'),
     s.role === 'admin' && [s.status === 'pending' && (s.confirmed ? [run(s, 'approve', 'Approve for publishing', ''), run(s, 'approve-view', 'Approve as view only', 'second')] : h('span', { class: 'muted' }, 'waiting for email confirmation')), s.status === 'active' && run(s, 'suspend', 'Suspend'),
@@ -752,7 +757,21 @@ async function activity() {
   show(h('h1', {}, 'Recent activity'), h('ul', { class: 'list' }, rows.map((a) => h('li', {}, `${when(a.at)} · ${a.actor || 'unknown'} · ${a.action} ${a.target} · ${a.ip}`))));
 }
 
-const routes = { items, item, categories, offers: offersPage, deals: dealsPage, inventory: inventoryPage, orders, chats, chat, deliveries, tracking, profile, team, performance, activity };
+// A call to one staff member. The call panel is made only while the drop-down is open, so closed rows never listen for calls.
+function callRow(base, label) {
+  const box = h('details', { ontoggle: (e) => {
+    const d = e.currentTarget;
+    d.querySelector('.call')?.remove(); // a closed drop-down stops listening
+    if (d.open) d.append(callPanel(base));
+  } }, h('summary', {}, label));
+  return box;
+}
+// The page a staff member lands on when someone calls them.
+async function incomingCall(id) {
+  if (!/^\d+$/.test(id || '')) return go('#/');
+  show(h('h1', {}, 'Call'), h('p', { class: 'muted' }, 'Press Answer when it rings.'), callPanel(`/api/admin/staff/${id}/call`));
+}
+const routes = { items, item, call: incomingCall, categories, offers: offersPage, deals: dealsPage, inventory: inventoryPage, orders, chats, chat, deliveries, tracking, profile, team, performance, activity };
 async function route() {
   onLive = () => {};
   clearInterval(timer);
