@@ -84,6 +84,18 @@ async function applyChange(c) {
         AND NOT EXISTS (SELECT 1 FROM inventory_outbox o WHERE o.sku = items.sku AND o.done_at IS NULL AND o.failed_at IS NULL)`,
     [c.sku, c.quantity]);
 }
+// Reads one product's stock right now. Used when an item is linked: the 30-second "what changed" list has already gone past that
+// product, so without this the item would keep its old number until someone changed the product in the inventory.
+export async function pullOne(sku) {
+  if (!inventoryOn()) return { found: null };
+  try {
+    const res = await call(`/api/sync/stock/${encodeURIComponent(sku)}`);
+    if (res.status === 404) return { found: false };
+    if (res.status !== 200 || !Number.isInteger(res.data?.quantity)) return { found: null };
+    await applyChange({ sku, quantity: res.data.quantity });
+    return { found: true, quantity: res.data.quantity };
+  } catch (e) { console.error(`inventory read of ${sku}: ${e.message}`); return { found: null }; }
+}
 const keep = (key, value) => query('INSERT INTO inventory_sync (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value', [key, value]);
 export async function pullStock() {
   let cursor = (await one(`SELECT value FROM inventory_sync WHERE key = 'cursor'`))?.value || '';

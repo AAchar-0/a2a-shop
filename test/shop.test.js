@@ -1102,7 +1102,11 @@ test('inventory link: SKU codes, sales queue and are sent once, stock comes back
   const other = await newItem({ title: 'Second boots' });
   // Linking: only letters, digits, dot, dash and underscore; one code belongs to one item.
   assert.equal((await owner.put(`/api/admin/items/${id}/sku`, { sku: 'bad code!' })).status, 400);
-  assert.equal((await owner.put(`/api/admin/items/${id}/sku`, { sku: 'BOOT-42' })).status, 204);
+  const linked = await owner.put(`/api/admin/items/${id}/sku`, { sku: 'BOOT-42' });
+  assert.deepEqual(linked.data, { found: true, quantity: 5 }, 'linking copies the inventory number at once');
+  assert.equal((await one('SELECT stock FROM items WHERE id = $1', [id])).stock, 5);
+  assert.deepEqual((await owner.put(`/api/admin/items/${other}/sku`, { sku: 'NOT-THERE' })).data, { found: false });
+  assert.equal((await owner.put(`/api/admin/items/${other}/sku`, { sku: '' })).status, 200);
   assert.equal((await owner.put(`/api/admin/items/${other}/sku`, { sku: 'BOOT-42' })).status, 409);
   assert.equal((await owner.get(`/api/admin/items/${id}`)).data.sku, 'BOOT-42');
   // Pull: the inventory has 5, so the shop shows 5.

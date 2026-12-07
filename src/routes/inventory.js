@@ -2,7 +2,7 @@
 import { Router } from 'express';
 import { query } from '../db.js';
 import { needs, owner, audit, VIEW_ONLY_MESSAGE } from '../auth.js';
-import { inventoryStatus, inventoryOn } from '../inventory.js';
+import { inventoryStatus, inventoryOn, pullOne } from '../inventory.js';
 import * as v from '../security/validate.js';
 
 export const inventory = Router();
@@ -20,7 +20,8 @@ inventory.put('/api/admin/items/:id/sku', needs('items'), async (req, res) => {
     throw e;
   }
   await audit(req, sku ? 'item.sku.set' : 'item.sku.cleared', `item #${itemId}${sku ? ` ${sku}` : ''}`);
-  res.sendStatus(204);
+  // Linking copies the inventory's number at once (found: true), says the code is unknown there (false), or could not look (null).
+  res.json(sku ? await pullOne(sku) : { found: null });
 });
 
 // The main admin sees whether the link is on, what waits to be sent, and what needs a person.

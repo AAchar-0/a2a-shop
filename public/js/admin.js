@@ -300,7 +300,9 @@ async function item(arg) {
   const skuForm = !isNew && !session.user.viewOnly && h('div', { class: 'panel' }, h('h2', {}, 'Inventory link'),
     h('p', { class: 'muted' }, 'Type this item\'s code from your inventory (its SKU) to link it. Once linked, the inventory decides how many are in stock, and every paid order takes one out of it. Leave it empty if the inventory does not track this item.'),
     form(field('Inventory code (SKU)', 'sku', { maxlength: '40', value: data.sku || '' }), 'Save code', async (f) => {
-      await api(`/api/admin/items/${arg}/sku`, { method: 'PUT', body: { sku: f.sku.trim() } });
+      const r = await api(`/api/admin/items/${arg}/sku`, { method: 'PUT', body: { sku: f.sku.trim() } });
+      if (r?.found === false) toast('Saved. The inventory has no product with this code yet, so the stock did not change.');
+      else if (r?.found) { toast(`Linked. The stock is now ${r.quantity}, from the inventory.`); await route(); }
     }, { lock: true, editLabel: 'Edit code' }));
   show(h('h1', {}, isNew ? 'New item' : 'Edit item'), notice, soldNote, ratingNote, skuForm, h('div', { class: 'two' },
     h('div', { class: 'panel' }, details, !isNew && h('p', {}, act('Remove item from shop', async () => {
