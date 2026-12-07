@@ -343,7 +343,7 @@ export function pickMap(lat, lon, { zoom = 16, onPick = () => {} } = {}) {
   };
   loadLeaflet().then((L) => {
     map = L.map(mapEl, { scrollWheelZoom: false }).setView([lat, lon], zoom);
-    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '© OpenStreetMap' }).addTo(map);
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '© OpenStreetMap', referrerPolicy: 'origin' } /* OpenStreetMap blocks map pictures that arrive with no Referer; only our web address is sent, never a page or a place */).addTo(map);
     marker = L.marker([lat, lon], { draggable: true }).addTo(map);
     const picked = (ll) => { marker.setLatLng(ll); onPick(six(ll.lat), six(ll.lng), map.getZoom()); };
     map.on('click', (e) => picked(e.latlng));
