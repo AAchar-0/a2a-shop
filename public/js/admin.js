@@ -73,7 +73,7 @@ let onLive = () => {};
 const banner = h('p', { class: 'safety mode', hidden: true }, 'View only mode: you can look at everything, but you cannot publish or change the live shop.');
 view.before(banner);
 // Safaricom's test environment can report "paid" without any real money moving, so staff are told when the shop is still in it.
-const testBanner = h('p', { class: 'safety mode', role: 'alert', hidden: true }, 'M-Pesa is in TEST mode: orders can show as paid without real money. Do not treat them as real sales.');
+const testBanner = h('p', { class: 'safety mode', role: 'alert', hidden: true }, 'Payments are in TEST mode: orders can show as paid without real money. Do not treat them as real sales.');
 view.before(testBanner);
 // Reminders from the main admin, shown on every page until acknowledged.
 const notes = h('div', { class: 'notes' });
@@ -343,12 +343,12 @@ async function orders() {
   const run = (o, action, label, question) => act(label, async () => {
     if (question && !confirm(question)) return;
     const r = await api(`/api/admin/orders/${o.id}/${action}`, { method: 'POST' });
-    if (action === 'recheck') alert(`M-Pesa says: ${r.result}`);
+    if (action === 'recheck') alert(`The payment company says: ${r.result}`);
     go('#/orders');
   });
   const list = (rows) => h('ul', { class: 'list' }, rows.map((o) => h('li', {},
     h('div', { class: 'row' }, h('strong', { class: 'grow' }, `${o.title} · ${money(o.amount)}${o.listPrice && o.listPrice !== o.amount ? ` (offer, normal ${money(o.listPrice)})` : ''}`), h('span', { class: `tag ${o.status}` }, o.status.replace('_', ' '))),
-    h('div', { class: 'muted' }, `${o.ref}${session.user.viewOnly ? ' · Customer details hidden' : ` · ${o.customer} · ${o.phone}`} · ${when(o.createdAt)}${o.receipt ? ` · M-Pesa ${o.receipt}` : ''}${o.fulfilledAt ? ' · Delivered' : ''}`),
+    h('div', { class: 'muted' }, `${o.ref}${session.user.viewOnly ? ' · Customer details hidden' : ` · ${o.customer} · ${o.phone}`} · ${when(o.createdAt)}${o.receipt ? ` · Receipt ${o.receipt}` : ''}${o.fulfilledAt ? ' · Delivered' : ''}`),
     h('div', { class: 'pre' }, o.mode === 'online' ? 'Online item: send it in chat.' : o.delivery),
     o.dispatch && o.dispatch !== 'none' && h('div', {}, h('span', { class: 'tag' }, DISPATCH[o.dispatch]), h('span', { class: 'muted' }, `${o.handler ? ` · prepared by ${o.handler}` : ' · waiting for an admin to be online'}${o.deliverer ? ` · deliverer ${o.deliverer}` : ''}`)),
     can('delivery') && o.dispatch === 'new' && (o.handlerId === session.user.id || isOwner()) && h('div', {}, run(o, 'ready', 'Packed: call a deliverer')),
@@ -359,11 +359,11 @@ async function orders() {
     o.lat !== null && o.lat !== undefined && locationLinks(o.lat, o.lon), o.note && h('div', {}, o.note),
     h('div', { class: 'row' }, o.clientId && can('chats') && h('a', { class: 'button ghost', href: `#/chat/${o.clientId}` }, 'Chat'),
       can('delivery') && o.status === 'paid' && !o.fulfilledAt && (!o.dispatch || o.dispatch === 'none') && run(o, 'fulfil', 'Mark delivered'),
-      can('payments') && ['pending', 'review', 'failed'].includes(o.status) && run(o, 'recheck', 'Check with M-Pesa'),
-      can('payments') && o.status === 'review' && run(o, 'release', 'Close and free the item', 'Only do this if your M-Pesa statement shows NO money for this order. Continue?'),
-      can('payments') && o.status === 'review' && run(o, 'owe-refund', 'Money received: refund it', 'Use this if your statement shows the money arrived. Continue?'),
+      can('payments') && ['pending', 'review', 'failed'].includes(o.status) && run(o, 'recheck', 'Check the payment'),
+      can('payments') && o.status === 'review' && run(o, 'release', 'Close and free the item', 'Only do this if your payment records show NO money for this order. Continue?'),
+      can('payments') && o.status === 'review' && run(o, 'owe-refund', 'Money received: refund it', 'Use this if your payment records show the money arrived. Continue?'),
       can('payments') && o.status === 'refund_due' && run(o, 'refunded', 'I have refunded it', 'Confirm you sent the money back?')))));
-  show(h('h1', {}, 'Orders'), h('p', { class: 'muted' }, 'Only M-Pesa can mark an order paid.'), h('h2', {}, `Needs action (${open.length})`), list(open), h('h2', {}, 'Other recent orders'), list(recent));
+  show(h('h1', {}, 'Orders'), h('p', { class: 'muted' }, 'Only a payment confirmed by the payment company can mark an order paid.'), h('h2', {}, `Needs action (${open.length})`), list(open), h('h2', {}, 'Other recent orders'), list(recent));
   };
   // New orders and handovers show up on their own, unless the admin is typing (a code, say).
   onLive = () => { if (!['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName)) draw().catch(() => {}); };

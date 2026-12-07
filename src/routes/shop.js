@@ -1,12 +1,13 @@
 // What customers can do: browse, search, buy, chat.
 import { Router } from 'express';
-import { config, mpesaConfigured } from '../config.js';
+import { config, paymentsConfigured, paymentsTest } from '../config.js';
+import { paystackOn, webhookValid } from '../paystack.js';
 import { query, one, many, tx } from '../db.js';
 import { client, findSession } from '../auth.js';
 import { limit, floodGuard, hit } from '../security/http.js';
 import { safeEqual } from '../security/crypto.js';
 import * as v from '../security/validate.js';
-import { VISIBLE, createOrder, createBatch, handleCallback, postMessage } from '../orders.js';
+import { VISIBLE, createOrder, createBatch, handleCallback, handlePaystackEvent, postMessage } from '../orders.js';
 import { SALE_SQL } from '../offers.js';
 import { openStream } from '../events.js';
 import { getRates } from '../rates.js';
@@ -17,7 +18,7 @@ export const imageUrl = (imageId, variant) => `/media/item/${imageId}/${variant}
 
 shop.get('/api/config', (req, res) => res.json({
   portfolioUrl: config.portfolioUrl, sourceUrl: config.sourceUrl, soldOutDays: config.soldOutDays,
-  payments: mpesaConfigured(), paymentsTestMode: config.mpesa.env === 'sandbox',
+  payments: paymentsConfigured(), paymentsTestMode: paymentsTest(), provider: config.pay.provider,
 }));
 
 shop.get('/api/rates', async (req, res) => {
@@ -191,7 +192,7 @@ function place(value) {
   return { lat, lon };
 }
 shop.post('/api/orders', client, limit('order', 10, 600), async (req, res) => {
-  if (!mpesaConfigured()) throw new v.HttpError(503, 'M-Pesa payments are not set up yet');
+  if (!paymentsConfigured()) throw new v.HttpError(503, 'Payments are not set up yet');
   if (config.requireVerifiedEmail && !req.user.email_verified_at) throw new v.HttpError(403, 'Confirm your email first');
   const input = {
     itemId: v.id(req.body.itemId), phone: v.phone(req.body.phone),
@@ -208,7 +209,7 @@ shop.post('/api/orders', client, limit('order', 10, 600), async (req, res) => {
 
 // Pay for several cart items with one M-Pesa prompt.
 shop.post('/api/orders/batch', client, limit('order', 10, 600), async (req, res) => {
-  if (!mpesaConfigured()) throw new v.HttpError(503, 'M-Pesa payments are not set up yet');
+  if (!paymentsConfigured()) throw new v.HttpError(503, 'Payments are not set up yet');
   if (config.requireVerifiedEmail && !req.user.email_verified_at) throw new v.HttpError(403, 'Confirm your email first');
   if (!Array.isArray(req.body.itemIds) || req.body.itemIds.length < 2 || req.body.itemIds.length > 20) throw new v.HttpError(400, 'Choose between 2 and 20 items');
   const itemIds = req.body.itemIds.map((n) => v.id(n));
@@ -226,7 +227,8 @@ shop.post('/api/orders/batch', client, limit('order', 10, 600), async (req, res)
 });
 
 // The receipt of a payment made for several items is kept on the first order of the group; every order shows it.
-const ORDER_FIELDS = `o.ref, o.status, o.amount_kes AS amount, coalesce(o.receipt, (SELECT l.receipt FROM orders l WHERE l.batch_ref = o.batch_ref AND l.receipt IS NOT NULL LIMIT 1)) AS receipt, o.created_at AS "createdAt", o.fulfilled_at AS "fulfilledAt", i.id AS "itemId", i.title, o.delivery_mode AS mode, o.delivery, o.lat, o.lon, o.dispatch`;
+const ORDER_FIELDS = `o.ref, o.status, o.amount_kes AS amount, coalesce(o.receipt, (SELECT l.receipt FROM orders l WHERE l.batch_ref = o.batch_ref AND l.receipt IS NOT NULL LIMIT 1)) AS receipt, o.created_at AS "createdAt", o.fulfilled_at AS "fulfilledAt", i.id AS "itemId", i.title, o.delivery_mode AS mode, o.delivery, o.lat, o.lon, o.dispatch,
+  CASE WHEN o.status = 'pending' THEN coalesce(o.pay_url, (SELECT l.pay_url FROM orders l WHERE l.batch_ref = o.batch_ref AND l.pay_url IS NOT NULL LIMIT 1)) END AS "payUrl"`;
 shop.get('/api/orders', client, async (req, res) => {
   res.json(await many(`SELECT ${ORDER_FIELDS} FROM orders o JOIN items i ON i.id = o.item_id WHERE o.user_id = $1 ORDER BY o.id DESC LIMIT 50`, [req.user.id]));
 });
@@ -284,4 +286,19 @@ mpesaCallback.post('/api/pay/callback/:secret/:ref', floodGuard(300), async (req
   if (!callbackSecret || !safeEqual(req.params.secret, callbackSecret)) return res.sendStatus(404);
   await handleCallback(String(req.params.ref), req.body);
   res.json({ ResultCode: 0, ResultDesc: 'Accepted' });
+});
+
+// ---------- Paystack calls this ----------
+export const paystackRoutes = Router();
+paystackRoutes.post('/api/pay/paystack/webhook', floodGuard(300), async (req, res) => {
+  if (!paystackOn() || !webhookValid(req.rawBody, req.headers)) return res.sendStatus(401);
+  await handlePaystackEvent(req.body);
+  res.sendStatus(200);
+});
+// After paying, Paystack sends the customer's browser here. Nothing is trusted from it: it only forwards to the order page,
+// which shows what the server itself knows. The reference must look like one of ours.
+paystackRoutes.get('/api/pay/return', floodGuard(300), async (req, res) => {
+  const ref = String(req.query.reference || req.query.trxref || '');
+  const order = /^A2A[A-Z0-9]{1,12}$/.test(ref) ? await one('SELECT batch_ref FROM orders WHERE ref = $1', [ref]) : null;
+  res.redirect(302, order ? `/#/order/${ref}${order.batch_ref ? '/all' : ''}` : '/#/orders');
 });

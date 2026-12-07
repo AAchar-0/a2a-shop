@@ -1245,3 +1245,94 @@ test('item deals: the admin routes validate, share deals between staff, and log 
   assert.equal((await owner.del(`/api/admin/deals/${made.data.id}`)).status, 204);
   assert.equal((await owner.get('/api/admin/deals')).data.some((d) => d.itemId === item), false);
 });
+
+test('paystack: card, M-Pesa and bank on one page; only a confirmed, matching payment sells; forged messages do nothing', async () => {
+  const { createHmac } = await import('node:crypto');
+  const { reconcile } = await import('../src/orders.js');
+  const was = { ...app.config.pay, ...app.config.paystack };
+  Object.assign(app.config.pay, { provider: 'paystack' });
+  Object.assign(app.config.paystack, { secretKey: 'sk_test_abc', webhookSecret: 'whsec_test', baseUrl: process.env.MPESA_BASE_URL });
+  const ps = app.mpesa.ps;
+  const sign = (body, key = 'sk_test_abc') => createHmac('sha512', key).update(body).digest('hex');
+  const hook = (body, headers = {}) => fetch(`${app.base}/api/pay/paystack/webhook`, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body });
+  try {
+    const cat = await client('cat');
+    const id = await newItem();
+    const pushesBefore = app.mpesa.pushes.length;
+    const res = await buy(cat, id);
+    assert.equal(res.status, 201);
+    assert.equal(res.data.payUrl, 'https://checkout.paystack.com/acc123');
+    assert.equal(app.mpesa.pushes.length, pushesBefore, 'no M-Pesa prompt: Paystack shows its own page');
+    const init = ps.inits.at(-1);
+    assert.equal(init.amount, '250000', 'the price comes from the shop, in cents');
+    assert.equal(init.currency, 'KES');
+    assert.equal(init.reference, res.data.ref);
+    assert.equal(init.authorization, 'Bearer sk_test_abc');
+    assert.equal(init.channels, undefined, 'the payment company decides which ways to pay are offered');
+    assert.equal((await cat.get(`/api/orders/${res.data.ref}`)).data.payUrl, 'https://checkout.paystack.com/acc123', 'a customer who closed the page can carry on');
+
+    const body = JSON.stringify({ event: 'charge.success', data: { reference: res.data.ref } });
+    assert.equal((await hook(body)).status, 401, 'no signature');
+    assert.equal((await hook(body, { 'x-paystack-signature': sign(body, 'wrong') })).status, 401, 'wrong signature');
+    assert.equal((await hook(body, { 'x-paystack-signature': sign(body) })).status, 200);
+    assert.equal((await cat.get(`/api/orders/${res.data.ref}`)).data.status, 'pending', 'a signed message alone sells nothing: Paystack itself must confirm');
+
+    ps.paid.set(res.data.ref, { amount: 100 }); // a wrong amount
+    await hook(body, { 'x-paystack-signature': sign(body) });
+    assert.equal((await cat.get(`/api/orders/${res.data.ref}`)).data.status, 'review');
+
+    // The newer header carries a time: an old recording cannot be replayed.
+    const t = Math.floor(Date.now() / 1000);
+    const stamped = (when) => ({ 'paystack-signature': `t=${when},v1=k1:${sign(`${when}.${body}`, 'whsec_test')}` });
+    assert.equal((await hook(body, stamped(t - 4000))).status, 401, 'too old');
+    assert.equal((await hook(body, { 'paystack-signature': `t=${t},v1=k1:${'0'.repeat(128)}` })).status, 401);
+
+    const dan = await client('dan');
+    const id2 = await newItem();
+    const o2 = (await buy(dan, id2)).data;
+    ps.paid.set(o2.ref, { amount: 250000, id: 42 });
+    const body2 = JSON.stringify({ event: 'charge.success', data: { reference: o2.ref } });
+    assert.equal((await hook(body2, stamped(t))).status, 401, 'signed for another message');
+    const ok = { 'paystack-signature': `t=${t},v1=k1:${sign(`${t}.${body2}`, 'whsec_test')}` };
+    await Promise.all([hook(body2, ok), hook(body2, ok)]);
+    assert.equal((await dan.get(`/api/orders/${o2.ref}`)).data.status, 'paid');
+    assert.equal((await dan.get(`/api/orders/${o2.ref}`)).data.receipt, 'PSK42');
+    assert.deepEqual(await one('SELECT stock, reserved FROM items WHERE id=$1', [id2]), { stock: 0, reserved: 0 });
+    assert.equal((await dan.get('/api/chat')).data.filter((m) => /Payment received/.test(m.body)).length, 1, 'sold once');
+
+    // A customer who never pays: the order is closed after a while and the item is free again.
+    const eve = await client('eve');
+    const id3 = await newItem();
+    const o3 = (await buy(eve, id3)).data;
+    await reconcile({ minAgeSeconds: 0, giveUpMinutes: 60 });
+    assert.equal((await eve.get(`/api/orders/${o3.ref}`)).data.status, 'pending', 'still has time to pay');
+    await reconcile({ minAgeSeconds: 0, giveUpMinutes: 0 });
+    assert.equal((await eve.get(`/api/orders/${o3.ref}`)).data.status, 'failed');
+    assert.equal((await one('SELECT reserved FROM items WHERE id=$1', [id3])).reserved, 0);
+
+    // A customer who paid but whose message was lost: the checker finds it.
+    const fay = await client('fay');
+    const id4 = await newItem();
+    const o4 = (await buy(fay, id4)).data;
+    ps.paid.set(o4.ref, { amount: 250000 });
+    await reconcile({ minAgeSeconds: 0 });
+    assert.equal((await fay.get(`/api/orders/${o4.ref}`)).data.status, 'paid');
+
+    // Paystack refusing the request frees the item at once.
+    const gus = await client('gus');
+    const id5 = await newItem();
+    ps.fail = [400, { status: false, message: 'Invalid key' }];
+    assert.equal((await buy(gus, id5)).status, 502);
+    ps.fail = null;
+    assert.equal((await one('SELECT reserved FROM items WHERE id=$1', [id5])).reserved, 0);
+
+    // The return address only forwards to the order page.
+    const back = await fetch(`${app.base}/api/pay/return?reference=${o2.ref}`, { redirect: 'manual' });
+    assert.equal(back.headers.get('location'), `/#/order/${o2.ref}`);
+    const evil = await fetch(`${app.base}/api/pay/return?reference=//evil.example`, { redirect: 'manual' });
+    assert.equal(evil.headers.get('location'), '/#/orders');
+  } finally {
+    Object.assign(app.config.pay, { provider: was.provider });
+    Object.assign(app.config.paystack, { secretKey: was.secretKey, webhookSecret: was.webhookSecret, baseUrl: was.baseUrl });
+  }
+});

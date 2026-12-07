@@ -2,7 +2,7 @@
 import express, { Router } from 'express';
 import { randomInt } from 'node:crypto';
 import QRCode from 'qrcode';
-import { config } from '../config.js';
+import { config, paymentsTest } from '../config.js';
 import { query, one, tx } from '../db.js';
 import { client, staff, staffSetup, startSession, endSession, findSession, publicUser, audit } from '../auth.js';
 import { hashPassword, verifyPassword, randomToken, sha256, hmac, encrypt, decrypt, newTotpSecret, matchTotp, newRecoveryCodes } from '../security/crypto.js';
@@ -201,7 +201,7 @@ accounts.post('/api/admin/auth/logout', staffSetup, async (req, res) => {
 
 accounts.get('/api/admin/me', async (req, res) => {
   const u = await findSession(req, 'staff');
-  res.json(u ? { user: publicUser(u), csrf: u.csrf, setupRequired: u.mfa_pending, mpesaTest: config.mpesa.env !== 'production' } : { user: null });
+  res.json(u ? { user: publicUser(u), csrf: u.csrf, setupRequired: u.mfa_pending, mpesaTest: paymentsTest() } : { user: null });
 });
 
 // A key that is not switched on yet is stored (encrypted) with the time it was made, and dropped after 30 minutes.

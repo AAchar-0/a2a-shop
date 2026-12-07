@@ -2,7 +2,9 @@
 import http from 'node:http';
 import { existsSync } from 'node:fs';
 
-const mpesa = { query: { ResultCode: '0' }, push: null, pushes: [], server: null,
+// A fake Paystack lives on the same fake server: ps.paid maps a reference to what Paystack would say about it.
+const ps = { inits: [], paid: new Map(), fail: null };
+const mpesa = { ps, query: { ResultCode: '0' }, push: null, pushes: [], server: null,
   rates: { result: 'success', rates: { USD: 1 / 130, GBP: 1 / 170 } } };
 mpesa.server = http.createServer((req, res) => {
   let body = '';
@@ -11,6 +13,18 @@ mpesa.server = http.createServer((req, res) => {
     const send = (s, d) => { res.writeHead(s, { 'content-type': 'application/json' }); res.end(JSON.stringify(d)); };
     if (req.url === '/rates') return send(200, mpesa.rates); // made-up exchange rates
     if (req.url.startsWith('/oauth')) return send(200, { access_token: 't', expires_in: '3599' });
+    if (req.url === '/transaction/initialize') {
+      if (ps.fail) return send(...ps.fail);
+      const b = JSON.parse(body);
+      ps.inits.push({ ...b, authorization: req.headers.authorization });
+      return send(200, { status: true, data: { authorization_url: 'https://checkout.paystack.com/acc123', access_code: 'acc123', reference: b.reference } });
+    }
+    if (req.url.startsWith('/transaction/verify/')) {
+      const ref = decodeURIComponent(req.url.split('/').pop());
+      const p = ps.paid.get(ref);
+      if (!p) return send(404, { status: false, message: 'Transaction reference not found' });
+      return send(200, { status: true, data: { reference: ref, status: 'success', amount: p.amount, currency: p.currency || 'KES', id: p.id ?? 1000 + ps.paid.size + [...ps.paid.keys()].indexOf(ref), gateway_response: 'Successful' } });
+    }
     if (req.url.endsWith('processrequest')) {
       if (mpesa.push) return send(...mpesa.push);
       const b = JSON.parse(body);

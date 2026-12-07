@@ -59,6 +59,14 @@ export const config = {
   // The invisible sign-up check (see human.js): puzzle size in bits (a multiple of 4) and how old a ticket must be.
   human: { bits: env.NODE_ENV === 'test' ? 8 : 16, minMs: env.NODE_ENV === 'test' ? 0 : 3000 },
   inventory: { url: (env.INVENTORY_URL || '').replace(/\/+$/, ''), user: env.INVENTORY_USER || '', password: env.INVENTORY_PASSWORD || '' },
+  // Which company takes the money: "paystack" (card, M-Pesa and bank on one page) or "mpesa" (Safaricom directly).
+  pay: { provider: env.PAYMENT_PROVIDER === 'paystack' ? 'paystack' : 'mpesa' },
+  paystack: {
+    secretKey: env.PAYSTACK_SECRET_KEY || '',
+    webhookSecret: env.PAYSTACK_WEBHOOK_SECRET || '',
+    // PAYSTACK_BASE_URL exists only so automated tests can point at a fake Paystack. It is ignored in production.
+    baseUrl: (!production && env.PAYSTACK_BASE_URL) || 'https://api.paystack.co',
+  },
   mpesa: {
     env: mpesaEnv,
     baseUrl: mpesaBase,
@@ -72,6 +80,10 @@ export const config = {
     callbackSecret: env.MPESA_CALLBACK_SECRET || '',
   },
 };
+
+// Is the chosen payment company fully set up? And is it still in test mode (no real money)?
+export const paymentsConfigured = () => (config.pay.provider === 'paystack' ? config.paystack.secretKey.startsWith('sk_') : mpesaConfigured());
+export const paymentsTest = () => (config.pay.provider === 'paystack' ? !config.paystack.secretKey.startsWith('sk_live_') : config.mpesa.env !== 'production');
 
 export const mpesaConfigured = () => {
   const m = config.mpesa;

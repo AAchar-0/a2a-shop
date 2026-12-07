@@ -241,7 +241,7 @@ admin.post('/api/admin/orders/:id/:action', needs('delivery', 'payments'), limit
   let result = 'done';
   if (action === 'recheck') result = await recheck(orderId);
   else if (action === 'release') {
-    if (!(await closeOrder(orderId, 'failed', 'Closed by admin after checking M-Pesa', ['review']))) throw changed();
+    if (!(await closeOrder(orderId, 'failed', 'Closed by admin after checking the payment records', ['review']))) throw changed();
   } else if (action === 'owe-refund') {
     if (!(await markRefundDue(orderId))) throw changed();
   } else if (action === 'fulfil') {

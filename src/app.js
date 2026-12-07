@@ -5,7 +5,7 @@ import { config } from './config.js';
 import { one } from './db.js';
 import { securityHeaders, sameOrigin, floodGuard, accessLog } from './security/http.js';
 import { accounts } from './routes/accounts.js';
-import { shop, mpesaCallback } from './routes/shop.js';
+import { shop, mpesaCallback, paystackRoutes } from './routes/shop.js';
 import { admin } from './routes/admin.js';
 import { delivery } from './routes/delivery.js';
 import { offers } from './routes/offers.js';
@@ -29,7 +29,8 @@ export function createApp() {
     setHeaders: (res, file) => { if (config.production && /[\\/](vendor|data|img)[\\/]/.test(file)) res.setHeader('Cache-Control', 'public, max-age=604800'); },
   }));
 
-  app.use(express.json({ limit: '32kb' }));
+  app.use(express.json({ limit: '32kb', verify: (req, res, buf) => { if (req.url.startsWith('/api/pay/paystack/')) req.rawBody = buf; } })); // the webhook signature covers the exact bytes
+  app.use(paystackRoutes); // Paystack is not a browser either
   app.use(mpesaCallback); // Safaricom is not a browser, so it comes before the browser-origin check
   app.use(floodGuard(), sameOrigin);
   app.use((req, res, next) => {

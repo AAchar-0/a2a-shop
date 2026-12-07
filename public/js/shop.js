@@ -110,7 +110,7 @@ async function home() {
   const drawChips = () => chips.replaceChildren(...[{ id: '', name: 'All' }, ...categories].map((c) =>
     h('button', { type: 'button', 'aria-pressed': String(String(c.id) === filters.category), onclick: () => { filters.category = String(c.id); drawChips(); load(); } }, c.name)));
   drawChips();
-  show(h('section', { class: 'intro' }, h('h1', {}, 'What are you looking for?'), h('p', {}, 'Search by name or pick a category. When you find something you like, you can pay for it with M-Pesa right here.'),
+  show(h('section', { class: 'intro' }, h('h1', {}, 'What are you looking for?'), h('p', {}, 'Search by name or pick a category. When you find something you like, you can pay for it right here.'),
     h('div', { class: 'row' }, search, h('div', {}, sort))), chips, grid, note, more);
   await load();
 }
@@ -139,7 +139,7 @@ function priceBlock(data, rates, deal) {
     const fmt = (n) => (current === 'KES' ? money(n) : foreign(n, current));
     shown.replaceChildren(...(deal.percent ? [h('s', { class: 'was', 'aria-label': 'Normal price' }, fmt(base)), ' ', fmt(now)] : [fmt(base)]));
     buttons.forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.currency === current)));
-    note.replaceChildren(...(current === 'KES' ? [] : [`You pay ${money(deal.price)} with M-Pesa. `, ratesCredit()]));
+    note.replaceChildren(...(current === 'KES' ? [] : [`You pay ${money(deal.price)} ${config.provider === 'paystack' ? 'in Kenya shillings' : 'with M-Pesa'}. `, ratesCredit()]));
   }
   draw();
   return h('div', {}, h('div', { class: 'row' }, shown, buttons), deal.percent > 0 && h('p', { class: 'safety' }, `Your offer: ${deal.percent}% off. ${offerLeft(deal)} discounted ${offerLeft(deal) === 1 ? 'order' : 'orders'} left, including this one.`), note);
@@ -202,12 +202,12 @@ async function item(id) {
   let action;
   let payButton = null;
   const picker = online ? null : deliveryPicker({ onState: (ok) => { if (payButton) payButton.hidden = !ok; } });
-  const payForm = form([field('M-Pesa phone number', 'phone', { type: 'tel', required: true, placeholder: '0712 345 678', autocomplete: 'tel' }),
+  const payForm = form([field(phoneLabel(), 'phone', { type: 'tel', required: true, placeholder: '0712 345 678', autocomplete: 'tel' }),
     online ? h('p', { class: 'muted' }, 'This item is sent to you online, so no delivery details are needed.') : picker.el],
   `Pay ${money(pay)}`, async (f) => {
     const where = picker?.get() ?? { delivery: '', location: null };
     const order = await api('/api/orders', { method: 'POST', body: { itemId: data.id, expected: pay, phone: f.phone, delivery: where.delivery, location: where.location } });
-    go(`#/order/${order.ref}`);
+    afterOrder(order, `#/order/${order.ref}`);
   });
   payButton = payForm.querySelector('button[type=submit]');
   payButton.hidden = Boolean(picker); // the Pay button appears once the location step is done
@@ -217,9 +217,9 @@ async function item(id) {
   } else if (!session.user) {
     action = [h('a', { class: 'button', href: '#/login' }, 'Sign in to buy')];
   } else if (!config.payments) {
-    action = [h('p', { class: 'safety' }, 'M-Pesa payments are not available yet. Send us a message in chat and we will help.')];
+    action = [h('p', { class: 'safety' }, 'Payments are not available yet. Send us a message in chat and we will help.')];
   } else {
-    action = [config.paymentsTestMode && h('p', { class: 'safety' }, 'M-Pesa is running in test mode. No real money is taken and nothing is delivered yet.'),
+    action = [config.paymentsTestMode && h('p', { class: 'safety' }, 'Payments are running in test mode. No real money is taken and nothing is delivered yet.'),
       data.onHold && h('p', { class: 'safety' }, 'Another customer is paying for this item right now.'),
       payForm];
   }
@@ -370,6 +370,11 @@ function locationEditor(ref, o) {
   return h('div', { class: 'panel' }, h('h2', {}, 'Delivery location'), h('p', { class: 'muted' }, 'You can change this until the deliverer collects your order from the shop.'), picker.el);
 }
 
+// Paystack's own payment page is the only outside address a customer is ever sent to. It must look exactly like one.
+const PAY_URL = /^https:\/\/[a-z0-9-]+(\.[a-z0-9-]+)*\.paystack\.com\/[A-Za-z0-9_\-./?=&%]{1,300}$/;
+const afterOrder = (order, orderPage) => (PAY_URL.test(order.payUrl || '') ? window.location.assign(order.payUrl) : go(orderPage));
+const phoneLabel = () => (config.provider === 'paystack' ? 'Phone number (for delivery)' : 'M-Pesa phone number');
+
 // Pay for one cart item or several at once: one phone number and one M-Pesa prompt for everything chosen.
 function checkout(items) {
   const deals = dealsFor(items);
@@ -380,7 +385,7 @@ function checkout(items) {
   let payButton = null;
   const picker = physical ? deliveryPicker({ onState: (ok) => { if (payButton) payButton.hidden = !ok; } }) : null;
   const pay = form([
-    field('M-Pesa phone number', 'phone', { type: 'tel', required: true, placeholder: '0712 345 678', autocomplete: 'tel' }),
+    field(phoneLabel(), 'phone', { type: 'tel', required: true, placeholder: '0712 345 678', autocomplete: 'tel' }),
     physical ? picker.el : h('p', { class: 'muted' }, 'These items are sent to you online, so no delivery details are needed.'),
   ], `Pay ${money(total)}`, async (f) => {
     const where = picker?.get() ?? { delivery: '', location: null };
@@ -389,14 +394,14 @@ function checkout(items) {
       ? await api('/api/orders', { method: 'POST', body: { itemId: items[0].id, expected: total, ...body } })
       : await api('/api/orders/batch', { method: 'POST', body: { itemIds: items.map((i) => i.id), expected: total, ...body } });
     close();
-    go(items.length === 1 ? `#/order/${made.ref}` : `#/order/${made.ref}/all`);
+    afterOrder(made, items.length === 1 ? `#/order/${made.ref}` : `#/order/${made.ref}/all`);
   });
   payButton = pay.querySelector('button[type=submit]');
   payButton.hidden = Boolean(picker); // the Pay button appears once the location step is done
-  box.append(h('h2', { id: 'checkout-title' }, 'Pay with M-Pesa'),
+  box.append(h('h2', { id: 'checkout-title' }, config.provider === 'paystack' ? 'Pay by card, M-Pesa or bank' : 'Pay with M-Pesa'),
     h('ul', { class: 'list' }, items.map((i) => h('li', { class: 'row' }, h('span', { class: 'grow' }, i.title), h('span', { class: 'price' }, deals.get(i.id).percent ? [h('s', { class: 'was' }, money(i.price)), ' ', money(deals.get(i.id).price)] : money(i.price))))),
     h('p', { class: 'price' }, `Total: ${money(total)}`),
-    config.paymentsTestMode && h('p', { class: 'safety' }, 'M-Pesa is running in test mode. No real money is taken and nothing is delivered yet.'),
+    config.paymentsTestMode && h('p', { class: 'safety' }, 'Payments are running in test mode. No real money is taken and nothing is delivered yet.'),
     pay, h('div', { class: 'row actions' }, h('button', { type: 'button', class: 'ghost', onclick: close }, 'Cancel')));
   box.addEventListener('cancel', (e) => { e.preventDefault(); close(); }); // the Escape key
   window.addEventListener('hashchange', close);
@@ -423,7 +428,7 @@ async function cart() {
             chosen.length === 1 ? `Pay for this item: ${money(sum(chosen))}` : `Pay for selected (${chosen.length}): ${money(sum(chosen))}`),
           (chosen.length === 0 || chosen.length < buyable.length) && h('button', { type: 'button', class: chosen.length ? 'ghost' : '', onclick: () => checkout(buyable) },
             `Pay for everything: ${money(sum(buyable))}`))
-        : h('p', { class: 'safety' }, 'M-Pesa payments are not available yet. Send us a message in chat and we will help.'),
+        : h('p', { class: 'safety' }, 'Payments are not available yet. Send us a message in chat and we will help.'),
     ].filter(Boolean)); // leave out the parts that do not apply, or the page shows the word "false"
   };
   const rows = list.map((i) => {
@@ -446,10 +451,10 @@ async function cart() {
 const DISPATCH = { new: 'Being prepared', ready: 'Packed, waiting for a deliverer', assigned: 'Assigned, leaving the store soon', out: 'On its way', delivered: 'Delivered' };
 const STATUS = { pending: 'Waiting for payment', paid: 'Paid', failed: 'Not paid', review: 'Being checked', refund_due: 'Refund due', refunded: 'Refunded' };
 const orderLine = (o) => [h('div', { class: 'row' }, h('strong', { class: 'grow' }, o.title), h('span', { class: `tag ${o.status}` }, STATUS[o.status])),
-  h('div', { class: 'muted' }, `${o.ref} · ${money(o.amount)} · ${when(o.createdAt)}${o.receipt ? ` · M-Pesa ${o.receipt}` : ''}${o.fulfilledAt ? ' · Delivered' : ''}`),
+  h('div', { class: 'muted' }, `${o.ref} · ${money(o.amount)} · ${when(o.createdAt)}${o.receipt ? ` · Receipt ${o.receipt}` : ''}${o.fulfilledAt ? ' · Delivered' : ''}`),
   o.dispatch && o.dispatch !== 'none' && h('div', { class: 'row' }, h('span', { class: 'tag' }, DISPATCH[o.dispatch]), ['assigned', 'out', 'delivered'].includes(o.dispatch) && h('a', { class: 'button ghost', href: `#/track/${o.ref}` }, 'Track order'))].filter(Boolean);
 
-const groupLines = (o) => [h('div', { class: 'muted' }, `${o.ref} · ${money(o.amount)} · ${when(o.createdAt)}${o.receipt ? ` · M-Pesa ${o.receipt}` : ''}`),
+const groupLines = (o) => [h('div', { class: 'muted' }, `${o.ref} · ${money(o.amount)} · ${when(o.createdAt)}${o.receipt ? ` · Receipt ${o.receipt}` : ''}`),
   h('ul', { class: 'list' }, o.items.map((i) => h('li', { class: 'row' }, h('span', { class: 'grow' }, i.title), h('span', { class: `tag ${i.status}` }, STATUS[i.status]), h('span', {}, money(i.amount)))))];
 
 async function order(ref, extra) {
@@ -465,9 +470,10 @@ async function order(ref, extra) {
     if (!editor) { editor = true; const e = locationEditor(ref, o); if (e) editBox.append(e); }
     box.replaceChildren(...[h('h1', {}, STATUS[o.status]), ...(group ? groupLines(o) : orderLine(o).flat()),
       o.delivery && h('p', { class: 'pre' }, `Deliver to: ${o.delivery}`), o.lat !== null && locationLinks(o.lat, o.lon),
-      h('p', {}, o.status === 'pending' ? 'Check your phone and enter your M-Pesa PIN. This page will update on its own.'
+      h('p', {}, o.status === 'pending' ? (config.provider === 'paystack' ? 'We are waiting for your payment. This page will update on its own.' : 'Check your phone and enter your M-Pesa PIN. This page will update on its own.')
         : o.status === 'paid' ? (o.mode === 'online' ? 'Thank you. We will send it to you in chat.' : 'Thank you. We will arrange delivery with you in chat.')
-          : o.status === 'failed' ? 'The payment did not go through. If money left your M-Pesa account, please message us in chat.' : 'An admin will message you in chat.'),
+          : o.status === 'failed' ? 'The payment did not go through. If money left your account, please message us in chat.' : 'An admin will message you in chat.'),
+      o.status === 'pending' && PAY_URL.test(o.payUrl || '') && h('p', {}, h('a', { class: 'button', href: o.payUrl, rel: 'noopener' }, 'Continue to payment')),
       h('div', { class: 'row' }, h('a', { class: 'button', href: '#/chat' }, 'Open chat'), group ? h('a', { class: 'button ghost', href: '#/orders' }, 'My orders') : h('a', { class: 'button ghost', href: `#/item/${o.itemId}` }, 'Back to item'))].filter(Boolean));
     if (o.fulfilledAt && !group && !box.querySelector('.panel')) { const p = await reviewPanel(ref); if (p) box.append(p); }
     if (o.status !== 'pending' || tries > 100) return;

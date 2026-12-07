@@ -5,6 +5,7 @@ import { config } from './config.js';
 import { HttpError } from './security/validate.js';
 import { randomToken } from './security/crypto.js';
 import { stkPush, stkQuery } from './mpesa.js';
+import { paystackOn, initialize as psInit, verify as psVerify } from './paystack.js';
 import { publish } from './events.js';
 import { giveTurn } from './turns.js';
 import { enterDispatch } from './delivery.js';
@@ -55,19 +56,46 @@ export async function createOrder(user, { itemId, phone, delivery, location, exp
       [newRef(), user.id, item.id, deal.price, phone, online ? '' : delivery, item.delivery_mode, where?.lat ?? null, where?.lon ?? null, deal.offerId, item.price_kes]); // the price always comes from the database
     return o;
   });
-  // 2) Ask Safaricom to show the PIN prompt (outside the transaction: never hold locks while waiting on a network).
+  // 2) Ask the payment company to take the payment (outside the transaction: never hold locks while waiting on a network).
+  const payUrl = await beginPayment(user, order, order.amount_kes, phone);
+  return { ...(await one('SELECT ref, status, amount_kes FROM orders WHERE id = $1', [order.id])), payUrl };
+}
+
+// Starts the payment of an order (or of the first order of a group). Paystack: returns the address of its payment page.
+// M-Pesa direct: the PIN prompt appears on the phone and nothing is returned. An unknown outcome keeps the reservation,
+// and the checker settles it later.
+const PS = 'ps:';
+async function beginPayment(user, lead, total, phone) {
   try {
-    const checkoutId = await stkPush({ amount: order.amount_kes, phone, ref: order.ref });
-    await query('UPDATE orders SET checkout_id = $2, checked_at = now() WHERE id = $1', [order.id, checkoutId]);
-  } catch (e) {
-    console.error(`order ${order.ref}: ${e.message}`);
-    if (e.definite) {
-      await closeOrder(order.id, 'failed', 'The payment request could not be sent');
-      throw new HttpError(502, 'M-Pesa did not accept the request. Check the number and try again.');
+    if (paystackOn()) {
+      // The reference is saved first, so even if Paystack's answer is lost the order can still be checked.
+      await query('UPDATE orders SET checkout_id = $2, checked_at = now() WHERE id = $1', [lead.id, PS + lead.ref]);
+      const url = await psInit({ email: user.email, amountKes: total, ref: lead.ref });
+      await query('UPDATE orders SET pay_url = $2 WHERE id = $1', [lead.id, url]);
+      return url;
     }
-    // Unknown outcome: keep the reservation and let the callback or the checker settle it.
+    const checkoutId = await stkPush({ amount: total, phone, ref: lead.ref });
+    await query('UPDATE orders SET checkout_id = $2, checked_at = now() WHERE id = $1', [lead.id, checkoutId]);
+  } catch (e) {
+    console.error(`order ${lead.ref}: ${e.message}`);
+    if (e.definite) {
+      await closeOrder(lead.id, 'failed', 'The payment request could not be sent');
+      throw new HttpError(502, paystackOn() ? 'The payment page could not be opened. Please try again.' : 'M-Pesa did not accept the request. Check the number and try again.');
+    }
   }
-  return one('SELECT ref, status, amount_kes FROM orders WHERE id = $1', [order.id]);
+  return null;
+}
+
+// Asks whoever holds the money whether an order was paid. For Paystack the amount and currency must also match what we charged.
+async function ask(checkoutId) {
+  if (!checkoutId.startsWith(PS)) return stkQuery(checkoutId);
+  const ref = checkoutId.slice(PS.length);
+  const r = await psVerify(ref);
+  if (r.state !== 'success') return r;
+  const o = await one('SELECT amount_kes, batch_ref FROM orders WHERE ref = $1', [ref]);
+  const total = o?.batch_ref ? (await one('SELECT sum(amount_kes)::int AS n FROM orders WHERE batch_ref = $1', [o.batch_ref])).n : o?.amount_kes;
+  if (!o || r.currency !== 'KES' || r.amountKes !== total) return { state: 'mismatch', receipt: r.receipt };
+  return r;
 }
 
 // Several items from the cart paid with ONE M-Pesa prompt. Each item still becomes its own order (so delivery,
@@ -105,18 +133,8 @@ export async function createBatch(user, { itemIds, phone, delivery, location, ex
     }
     return { lead: made[0], total };
   });
-  try {
-    const checkoutId = await stkPush({ amount: orders.total, phone, ref: orders.lead.ref });
-    await query('UPDATE orders SET checkout_id = $2, checked_at = now() WHERE id = $1', [orders.lead.id, checkoutId]);
-  } catch (e) {
-    console.error(`order ${orders.lead.ref}: ${e.message}`);
-    if (e.definite) {
-      await closeOrder(orders.lead.id, 'failed', 'The payment request could not be sent');
-      throw new HttpError(502, 'M-Pesa did not accept the request. Check the number and try again.');
-    }
-    // Unknown outcome: keep the reservations and let the callback or the checker settle the group.
-  }
-  return one('SELECT ref, status FROM orders WHERE id = $1', [orders.lead.id]).then((o) => ({ ...o, amount_kes: orders.total }));
+  const payUrl = await beginPayment(user, orders.lead, orders.total, phone);
+  return one('SELECT ref, status FROM orders WHERE id = $1', [orders.lead.id]).then((o) => ({ ...o, amount_kes: orders.total, payUrl }));
 }
 
 // Every order paid together with this one (just itself when it was paid alone), in a fixed order.
@@ -228,10 +246,12 @@ export async function reconcile({ minAgeSeconds = 30, giveUpMinutes = 15 } = {})
       if (o.old) await toReview(o.id, 'M-Pesa never answered; check your statement before freeing the item');
       continue;
     }
-    const r = await stkQuery(o.checkout_id);
-    if (r.state === 'success') await settlePaid(o.id);
+    const r = await ask(o.checkout_id);
+    if (r.state === 'success') await settlePaid(o.id, r.receipt ?? null);
     else if (r.state === 'failed') await closeOrder(o.id, 'failed', r.reason);
-    else if (o.old) await toReview(o.id, 'M-Pesa gave no clear answer; check your statement');
+    else if (r.state === 'abandoned') { if (o.old) await closeOrder(o.id, 'failed', 'The payment was not completed'); }
+    else if (r.state === 'mismatch') await toReview(o.id, `The amount paid differs from the order. Check your payment records. Receipt ${r.receipt}`);
+    else if (o.old) await toReview(o.id, 'The payment company gave no clear answer; check your payment records');
   }
 }
 
@@ -255,7 +275,21 @@ export async function recheck(orderId) {
   // In a group paid with one prompt, the first order carries the M-Pesa payment.
   const o = me?.batch_ref ? await one('SELECT * FROM orders WHERE batch_ref = $1 ORDER BY id LIMIT 1', [me.batch_ref]) : me;
   if (!o?.checkout_id || !['pending', 'review', 'failed'].includes(me.status)) throw new HttpError(409, 'Nothing to check for this order');
-  const r = await stkQuery(o.checkout_id);
-  if (r.state === 'success') await settlePaid(o.id);
+  const r = await ask(o.checkout_id);
+  if (r.state === 'success') await settlePaid(o.id, r.receipt ?? null);
+  else if (r.state === 'mismatch') await toReview(o.id, `The amount paid differs from the order. Check your payment records. Receipt ${r.receipt}`);
   return r.state;
+}
+
+// Paystack tells us a payment happened. The message is only a hint: the payment is asked about at Paystack again
+// (with the amount checked) before anything is marked paid, so a forged message can never sell anything.
+export async function handlePaystackEvent(event) {
+  if (event?.event !== 'charge.success') return;
+  const ref = String(event.data?.reference || '');
+  if (!/^A2A[A-Z0-9]{1,12}$/.test(ref)) return;
+  const order = await one('SELECT id, checkout_id FROM orders WHERE ref = $1', [ref]);
+  if (!order || order.checkout_id !== PS + ref) return;
+  const r = await ask(order.checkout_id);
+  if (r.state === 'success') return settlePaid(order.id, r.receipt);
+  if (r.state === 'mismatch') await toReview(order.id, `The amount paid differs from the order. Check your payment records. Receipt ${r.receipt}`);
 }
