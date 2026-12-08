@@ -70,7 +70,8 @@ inventory.server = http.createServer((req, res) => {
     const stockOf = url.pathname.match(/^\/api\/sync\/stock\/(.+)$/);
     if (stockOf) {
       const sku = decodeURIComponent(stockOf[1]);
-      return inventory.products.has(sku) ? send(200, { sku, quantity: inventory.products.get(sku) }) : send(404, {});
+      if (inventory.noRoute) return send(404, { title: 'Not Found', detail: `No static resource api/sync/stock/${sku}.` }); // an inventory that lacks this door
+      return inventory.products.has(sku) ? send(200, { sku, quantity: inventory.products.get(sku) }) : send(404, { title: 'Not found', detail: `No product with SKU ${sku}` });
     }
     if (url.pathname === '/api/sync/changes') {
       const after = Number((url.searchParams.get('after') || '0_0').split('_')[1] || 0);

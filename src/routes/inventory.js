@@ -2,7 +2,7 @@
 import { Router } from 'express';
 import { query } from '../db.js';
 import { needs, owner, audit, VIEW_ONLY_MESSAGE } from '../auth.js';
-import { inventoryStatus, inventoryOn, pullOne } from '../inventory.js';
+import { inventoryStatus, inventoryOn, pullOne, probe } from '../inventory.js';
 import * as v from '../security/validate.js';
 
 export const inventory = Router();
@@ -26,6 +26,11 @@ inventory.put('/api/admin/items/:id/sku', needs('items'), async (req, res) => {
 
 // The main admin sees whether the link is on, what waits to be sent, and what needs a person.
 inventory.get('/api/admin/inventory', owner, async (req, res) => res.json(await inventoryStatus()));
+inventory.get('/api/admin/inventory/check/:sku', owner, async (req, res) => {
+  const sku = String(req.params.sku);
+  if (!/^[A-Za-z0-9_.-]{1,40}$/.test(sku)) throw new v.HttpError(400, 'The inventory code may use letters, digits, dot, dash and underscore only.');
+  res.json(await probe(sku));
+});
 inventory.post('/api/admin/inventory/:id/retry', owner, async (req, res) => {
   const id = v.id(req.params.id);
   await query('UPDATE inventory_outbox SET failed_at = NULL, next_try_at = now(), tries = 0 WHERE id = $1 AND done_at IS NULL', [id]);

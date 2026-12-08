@@ -316,10 +316,19 @@ async function item(arg) {
 async function inventoryPage() {
   if (!isOwner()) return go('#/items');
   const s = await api('/api/admin/inventory');
+  const checked = h('p', { role: 'status' });
   show(h('h1', {}, 'Inventory link'),
     h('div', { class: 'panel narrow' },
       h('p', {}, s.on ? 'The link is on.' : 'The link is off. Set INVENTORY_URL, INVENTORY_USER and INVENTORY_PASSWORD in the shop\'s settings to turn it on.'),
-      s.on && h('p', { class: 'muted' }, `Last successful sync: ${s.lastOk ? when(s.lastOk) : 'not yet'}. Sales waiting to be sent: ${s.waiting}.`)),
+      s.on && h('p', { class: 'muted' }, `Last successful sync: ${s.lastOk ? when(s.lastOk) : 'not yet'}. Sales waiting to be sent: ${s.waiting}.`),
+      s.problem && h('p', { class: 'safety' }, `Last problem with the stock check (${when(s.problem.at)}): ${s.problem.text}`)),
+    s.on && h('div', { class: 'panel narrow' }, h('h2', {}, 'Check one code'), h('p', { class: 'muted' }, 'Asks the inventory right now what it says about a code.'),
+      form(field('Inventory code', 'sku', { required: true, maxlength: '40' }), 'Check now', async (f) => {
+        const r = await api(`/api/admin/inventory/check/${encodeURIComponent(f.sku.trim())}`);
+        checked.textContent = r.status === 200 ? `The inventory says: ${r.quantity} in stock.`
+          : r.status === 404 ? `The inventory answered "not found"${r.detail ? ` (${r.detail})` : ''}.`
+            : `The inventory answered ${r.status || 'nothing'}${r.detail ? `: ${r.detail}` : ''}.`;
+      }), checked),
     h('h2', {}, `Needs a person (${s.failed.length})`),
     s.failed.length ? h('ul', { class: 'list' }, s.failed.map((f) => h('li', {},
       h('div', { class: 'row' }, h('strong', { class: 'grow' }, `${f.sku} · ${f.reference}`),

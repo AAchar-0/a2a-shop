@@ -1145,6 +1145,16 @@ test('inventory link: SKU codes, sales queue and are sent once, stock comes back
   inv.down = false;
   inv.set('BOOT-42', 0);
   assert.equal((await buy(buyer2, id)).status, 409);
+  inv.products.delete('BOOT-42'); // the inventory has no such code at all
+  assert.equal((await buy(buyer2, id)).status, 409);
+  assert.match((await owner.get('/api/admin/inventory')).data.problem.text, /no product with the code "BOOT-42"/);
+  inv.noRoute = true; // an inventory without the stock door says something different, and the main admin is told exactly what
+  assert.equal((await buy(buyer2, id)).status, 503);
+  assert.match((await owner.get('/api/admin/inventory')).data.problem.text, /HTTP 404: No static resource/);
+  assert.deepEqual((await owner.get('/api/admin/inventory/check/BOOT-42')).data, { status: 404, quantity: null, detail: 'No static resource api/sync/stock/BOOT-42.' });
+  inv.noRoute = false;
+  assert.equal((await owner.get('/api/admin/inventory/check/bad%20code')).status, 400);
+  assert.equal((await ann.get('/api/admin/inventory/check/BOOT-42')).status, 401);
   inv.set('BOOT-42', 4);
   // The stock of a linked item cannot be typed over in the shop.
   const detail = (await owner.get(`/api/admin/items/${id}`)).data;

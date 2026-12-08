@@ -44,13 +44,35 @@ export async function ensureInStock(itemIds) {
   for (const { sku, title } of skus) {
     let res;
     try { res = await call(`/api/sync/stock/${encodeURIComponent(sku)}`); }
-    catch (e) { console.error(`inventory stock check: ${e.message}`); throw new HttpError(503, 'We cannot confirm stock right now. Please try again in a minute.'); }
-    if (res.status === 404) throw new HttpError(409, `Sorry, "${title}" is not available right now.`);
-    if (res.status !== 200 || !Number.isInteger(res.data?.quantity)) throw new HttpError(503, 'We cannot confirm stock right now. Please try again in a minute.');
+    catch (e) {
+      console.error(`inventory stock check: ${e.message}`);
+      await note(`The inventory could not be reached: ${e.message}`).catch(() => {});
+      throw new HttpError(503, 'We cannot confirm stock right now. Please try again in a minute.');
+    }
+    // The inventory says "no product with this code" (a real answer) or something else (a missing door, a wrong address...).
+    // The exact answer is kept for the main admin, so a problem on the inventory's side can be found without guessing.
+    if (res.status === 404 && /^No product with SKU/.test(String(res.data?.detail))) {
+      await note(`The inventory has no product with the code "${sku}". Check that it is spelled exactly the same there.`);
+      throw new HttpError(409, `Sorry, "${title}" is not available right now.`);
+    }
+    if (res.status !== 200 || !Number.isInteger(res.data?.quantity)) {
+      await note(`Asking the inventory about "${sku}" got HTTP ${res.status}: ${String(res.data?.detail || res.data?.message || res.data?.error || 'no message').slice(0, 160)}`);
+      throw new HttpError(503, 'We cannot confirm stock right now. Please try again in a minute.');
+    }
     // Sales that were paid but not yet sent to the inventory are still in its number.
     const waiting = (await one(`SELECT coalesce(sum(quantity), 0)::int AS n FROM inventory_outbox WHERE sku = $1 AND done_at IS NULL AND failed_at IS NULL`, [sku])).n;
     if (res.data.quantity - waiting < 1) throw new HttpError(409, `Sorry, "${title}" is out of stock`);
   }
+  await query(`DELETE FROM inventory_sync WHERE key = 'stock_problem'`); // the check works again
+}
+
+// Asks the inventory about one code and reports exactly what it said (for the "Check now" box on the Inventory page).
+export async function probe(sku) {
+  if (!inventoryOn()) return { status: 0, detail: 'The link is off.' };
+  try {
+    const r = await call(`/api/sync/stock/${encodeURIComponent(sku)}`);
+    return { status: r.status, quantity: Number.isInteger(r.data?.quantity) ? r.data.quantity : null, detail: String(r.data?.detail || r.data?.message || r.data?.error || '').slice(0, 160) };
+  } catch (e) { return { status: 0, quantity: null, detail: String(e.message).slice(0, 160) }; }
 }
 
 // The queue is claimed 5 minutes at a time ("SKIP LOCKED"), so several servers can share it without sending a sale twice.
@@ -96,6 +118,7 @@ export async function pullOne(sku) {
     return { found: true, quantity: res.data.quantity };
   } catch (e) { console.error(`inventory read of ${sku}: ${e.message}`); return { found: null }; }
 }
+const note = (text) => keep('stock_problem', `${new Date().toISOString()}|${text}`);
 const keep = (key, value) => query('INSERT INTO inventory_sync (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value', [key, value]);
 export async function pullStock() {
   let cursor = (await one(`SELECT value FROM inventory_sync WHERE key = 'cursor'`))?.value || '';
@@ -118,10 +141,12 @@ export async function syncInventory() {
 }
 
 export async function inventoryStatus() {
-  const [counts, failed, last] = await Promise.all([
+  const [counts, failed, last, problem] = await Promise.all([
     one(`SELECT count(*) FILTER (WHERE done_at IS NULL AND failed_at IS NULL)::int AS waiting, count(*) FILTER (WHERE failed_at IS NOT NULL AND done_at IS NULL)::int AS failed FROM inventory_outbox`),
     many(`SELECT id, reference, sku, last_error AS error, failed_at AS "failedAt" FROM inventory_outbox WHERE failed_at IS NOT NULL AND done_at IS NULL ORDER BY id DESC LIMIT 50`),
     one(`SELECT value FROM inventory_sync WHERE key = 'last_ok'`),
+    one(`SELECT value FROM inventory_sync WHERE key = 'stock_problem'`),
   ]);
-  return { on: inventoryOn(), waiting: counts.waiting, failed, lastOk: last?.value || null };
+  const [problemAt, ...problemText] = (problem?.value || '').split('|');
+  return { on: inventoryOn(), waiting: counts.waiting, failed, lastOk: last?.value || null, problem: problem ? { at: problemAt, text: problemText.join('|') } : null };
 }
