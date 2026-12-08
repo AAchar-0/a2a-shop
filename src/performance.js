@@ -26,7 +26,7 @@ export const performance = (days) => many(
             count(*) FILTER (WHERE action IN ('item.updated','item.changes_saved'))::int AS "itemsEdited",
             count(*) FILTER (WHERE action = 'item.removed')::int AS "itemsRemoved",
             count(*) FILTER (WHERE action = 'order.fulfil')::int AS "ordersDelivered",
-            count(*) FILTER (WHERE action IN ('order.recheck','order.release','order.owe-refund','order.refunded'))::int AS "paymentActions"
+            count(*) FILTER (WHERE action IN ('order.recheck','order.release','order.owe-refund','order.refund','order.refund-restock','order.refunded'))::int AS "paymentActions"
        FROM audit_log, start WHERE actor_id = u.id AND audit_log.at >= start.at) a
     WHERE u.kind = 'staff' AND u.role = 'admin' AND u.status IN ('active','suspended')
     ORDER BY u.name`, [days, SLOW_MINUTES * 60]);

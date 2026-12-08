@@ -61,7 +61,7 @@ export async function ensureInStock(itemIds, quantities = {}) {
       throw new HttpError(503, 'We cannot confirm stock right now. Please try again in a minute.');
     }
     // Sales that were paid but not yet sent to the inventory are still in its number.
-    const waiting = (await one(`SELECT coalesce(sum(quantity), 0)::int AS n FROM inventory_outbox WHERE sku = $1 AND done_at IS NULL AND failed_at IS NULL`, [sku])).n;
+    const waiting = (await one(`SELECT coalesce(sum(CASE WHEN type = 'IN' THEN -quantity ELSE quantity END), 0)::int AS n FROM inventory_outbox WHERE sku = $1 AND done_at IS NULL AND failed_at IS NULL`, [sku])).n;
     if (res.data.quantity - waiting < want) throw new HttpError(409, res.data.quantity - waiting < 1 ? `Sorry, "${title}" is out of stock` : `Only ${res.data.quantity - waiting} of "${title}" left`);
   }
   await query(`DELETE FROM inventory_sync WHERE key = 'stock_problem'`); // the check works again
@@ -110,12 +110,12 @@ export async function pushSales(limit = 20) {
     `UPDATE inventory_outbox SET tries = tries + 1, next_try_at = now() + interval '5 minutes'
       WHERE id IN (SELECT id FROM inventory_outbox WHERE done_at IS NULL AND failed_at IS NULL AND next_try_at <= now()
                     ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED)
-  RETURNING id, reference, sku, quantity, tries`, [limit]);
+  RETURNING id, reference, sku, quantity, tries, type`, [limit]);
   for (const r of due) {
     const later = (why) => query(`UPDATE inventory_outbox SET last_error = $2, next_try_at = now() + make_interval(mins => least(60, power(2, least($3, 6)))::int) WHERE id = $1`, [r.id, String(why).slice(0, 200), r.tries]);
     let res;
     try {
-      res = await call('/api/sync/movements', { method: 'POST', body: { sku: r.sku, type: 'OUT', quantity: r.quantity, note: `A2A shop ${r.reference}`, reference: r.reference } });
+      res = await call('/api/sync/movements', { method: 'POST', body: { sku: r.sku, type: r.type, quantity: r.quantity, note: `A2A shop ${r.type === 'IN' ? 'refund ' : ''}${r.reference}`, reference: r.reference } });
     } catch (e) { await later(e.message); continue; }
     if (res.status === 201) await query('UPDATE inventory_outbox SET done_at = now(), last_error = NULL WHERE id = $1', [r.id]);
     // 400, 404 and 409 will never work by waiting (unknown SKU, not enough stock there): a person must look at them.

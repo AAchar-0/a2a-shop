@@ -1457,3 +1457,53 @@ test('quantity in a cart payment: each item has its own number, offers count eve
   assert.equal((await one('SELECT reserved FROM items WHERE id=$1', [x])).reserved, 2);
   assert.equal((await ida.post('/api/orders/batch', { itemIds: [x, y], quantities: { [y]: 2 }, phone: '0755555555', delivery: 'Nairobi CBD pickup' })).status, 409);
 });
+
+test('refunds: a paid order can be refunded, with the item put back in stock here and in the inventory, or not', async () => {
+  await app.db.query('DELETE FROM rate_limits');
+  const inv = app.inventory;
+  const { settlePaid } = await import('../src/orders.js');
+  const paid = async (who, itemId) => {
+    const o = (await buy(who, itemId)).data;
+    const row = await one('SELECT id FROM orders WHERE ref = $1', [o.ref]);
+    await settlePaid(row.id);
+    return row.id;
+  };
+  inv.set('REF-1', 3);
+  const id = await newItem({ title: 'Refund boots', stock: 3, delivery_mode: 'online' });
+  await owner.put(`/api/admin/items/${id}/sku`, { sku: 'REF-1' });
+  const ray = await client('ray');
+  const first = await paid(ray, id);
+  assert.equal((await ray.post(`/api/admin/orders/${first}/refund`)).status, 401, 'customers cannot refund');
+  // The sale has not reached the inventory yet: refunding with restock cancels that sale there, and sends nothing.
+  assert.equal((await owner.post(`/api/admin/orders/${first}/refund-restock`)).status, 200);
+  assert.equal((await one('SELECT status FROM orders WHERE id=$1', [first])).status, 'refund_due');
+  assert.equal((await one('SELECT stock FROM items WHERE id=$1', [id])).stock, 3);
+  assert.equal((await one('SELECT count(*)::int AS n FROM inventory_outbox WHERE sku = $1', ['REF-1'])).n, 0);
+  assert.equal((await owner.post(`/api/admin/orders/${first}/refund`)).status, 409, 'only a paid order can be refunded, and only once');
+  assert.equal((await owner.post(`/api/admin/orders/${first}/refunded`)).status, 200);
+  assert.match((await ray.get('/api/chat')).data.at(-1).body, /refund .* has been sent/);
+
+  // The sale already reached the inventory: the stock is put back there with an IN movement, once.
+  await app.db.query('DELETE FROM rate_limits');
+  const second = await paid(ray, id);
+  await app.syncInventory();
+  assert.equal(inv.products.get('REF-1'), 2);
+  assert.equal((await owner.post(`/api/admin/orders/${second}/refund-restock`)).status, 200);
+  await app.syncInventory(); await app.syncInventory();
+  assert.equal(inv.products.get('REF-1'), 3, 'the inventory got the unit back, once');
+  assert.equal((await one('SELECT stock FROM items WHERE id=$1', [id])).stock, 3);
+  assert.equal((await one(`SELECT count(*)::int AS n FROM inventory_outbox WHERE type = 'IN'`)).n, 1);
+
+  // Without restock the stock stays as it was; a delivered item can never be restocked.
+  await app.db.query('DELETE FROM rate_limits');
+  const third = await paid(ray, id);
+  await app.syncInventory();
+  assert.equal((await owner.post(`/api/admin/orders/${third}/refund`)).status, 200);
+  await app.syncInventory();
+  assert.equal(inv.products.get('REF-1'), 2, 'not restocked');
+  await app.db.query('DELETE FROM rate_limits');
+  const fourth = await paid(ray, id);
+  await app.db.query(`UPDATE orders SET fulfilled_at = now() WHERE id = $1`, [fourth]);
+  assert.equal((await owner.post(`/api/admin/orders/${fourth}/refund-restock`)).status, 409);
+  assert.equal((await owner.post(`/api/admin/orders/${fourth}/refund`)).status, 200);
+});

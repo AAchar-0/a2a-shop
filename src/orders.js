@@ -228,6 +228,40 @@ async function settleOne(db, orderId, receipt) {
   if (order.delivery_mode === 'physical') await enterDispatch(db, order.id); // goes to the admin of its sector
 }
 
+// An admin refunds a PAID order: it becomes "refund due" and the money is then sent back by hand (by "I have refunded it").
+// restock = the item is coming back to the shop: the shop's stock goes up by one and the inventory is told (an IN movement), unless
+// the sale had not reached the inventory yet, in which case that sale is simply cancelled there. Nothing is restocked for an item
+// that has left the shop. An order already on its way cannot be refunded until it is delivered or comes back.
+export function refundOrder(orderId, { restock }) {
+  return tx(async (db) => {
+    const order = await lockOrder(db, orderId);
+    if (!order || order.status !== 'paid') return false;
+    if (order.dispatch === 'out') throw new HttpError(409, 'This order is on its way. Refund it after it is delivered or comes back.');
+    const gone = order.dispatch === 'delivered' || order.fulfilled_at;
+    if (restock && gone) throw new HttpError(409, 'This item was delivered, so it cannot be put back in stock. Use "Refund, do not restock".');
+    await db.query(`UPDATE orders SET status = 'refund_due', note = $2, dispatch = CASE WHEN dispatch IN ('new','ready','assigned') THEN 'none' ELSE dispatch END WHERE id = $1`,
+      [order.id, restock ? 'Refund started; item put back in stock' : 'Refund started; item not put back in stock']);
+    if (restock) {
+      await db.query(`UPDATE items SET stock = stock + 1, sold_out_at = NULL, version = version + 1 WHERE id = $1`, [order.item_id]);
+      const sale = (await db.query(`SELECT id, done_at FROM inventory_outbox WHERE reference = $1`, [`a2a-${order.ref}`])).rows[0];
+      if (sale && !sale.done_at) await db.query('DELETE FROM inventory_outbox WHERE id = $1', [sale.id]); // never sent: nothing to put back there
+      else if (sale) await db.query(`INSERT INTO inventory_outbox (reference, sku, quantity, type) SELECT $2, sku, 1, 'IN' FROM items WHERE id = $1 AND sku IS NOT NULL ON CONFLICT (reference) DO NOTHING`, [order.item_id, `a2a-refund-${order.ref}`]);
+    }
+    await postMessage(db, { clientId: order.user_id, fromStaff: true, itemId: order.item_id, body: `We have started a refund for order ${order.ref}. We will message you here when the money has been sent back.` });
+    return true;
+  });
+}
+
+// The money has been sent back by hand: close the refund and tell the customer.
+export function markRefunded(orderId) {
+  return tx(async (db) => {
+    const { rows: [o] } = await db.query(`UPDATE orders SET status = 'refunded' WHERE id = $1 AND status = 'refund_due' RETURNING ref, user_id, item_id`, [orderId]);
+    if (!o) return false;
+    await postMessage(db, { clientId: o.user_id, fromStaff: true, itemId: o.item_id, body: `Your refund for order ${o.ref} has been sent. It can take a little while to show in your account.` });
+    return true;
+  });
+}
+
 const toReview = (orderId, note) => query(`UPDATE orders SET status = 'review', note = $2 WHERE (id = $1 OR (batch_ref IS NOT NULL AND batch_ref = (SELECT batch_ref FROM orders WHERE id = $1))) AND status IN ('pending','failed')`, [orderId, note]);
 
 // Callbacks are not signed by Safaricom, so one is treated as a hint and then verified by asking Safaricom.

@@ -73,7 +73,7 @@ inventory.server = http.createServer((req, res) => {
       const m = JSON.parse(body);
       if (!inventory.products.has(m.sku)) return send(404, { title: 'Not found', detail: `No product with SKU ${m.sku}` });
       if (inventory.refs.has(m.reference)) return send(201, { resultingQuantity: inventory.products.get(m.sku), reference: m.reference });
-      const left = inventory.products.get(m.sku) - m.quantity;
+      const left = inventory.products.get(m.sku) + (m.type === 'IN' ? m.quantity : -m.quantity);
       if (left < 0) return send(409, { title: 'Conflict', detail: `Not enough stock for ${m.sku}` });
       inventory.refs.set(m.reference, m);
       inventory.set(m.sku, left);

@@ -415,6 +415,9 @@ CREATE TABLE IF NOT EXISTS inventory_outbox (
 );
 CREATE INDEX IF NOT EXISTS inventory_outbox_due ON inventory_outbox (next_try_at) WHERE done_at IS NULL AND failed_at IS NULL;
 CREATE INDEX IF NOT EXISTS inventory_outbox_sku ON inventory_outbox (sku) WHERE done_at IS NULL AND failed_at IS NULL;
+-- OUT = a sale; IN = stock put back after a refund.
+ALTER TABLE inventory_outbox ADD COLUMN IF NOT EXISTS type text NOT NULL DEFAULT 'OUT';
+DO $$ BEGIN ALTER TABLE inventory_outbox ADD CONSTRAINT inventory_outbox_type_check CHECK (type IN ('OUT','IN')); EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 CREATE TABLE IF NOT EXISTS inventory_sync (key text PRIMARY KEY, value text NOT NULL);
 -- The Paystack payment page of an unpaid order, so a customer who closed it can carry on.
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS pay_url text;

@@ -425,6 +425,8 @@ async function orders() {
       can('payments') && ['pending', 'review', 'failed'].includes(o.status) && run(o, 'recheck', 'Check the payment'),
       can('payments') && o.status === 'review' && run(o, 'release', 'Close and free the item', 'Only do this if your payment records show NO money for this order. Continue?'),
       can('payments') && o.status === 'review' && run(o, 'owe-refund', 'Money received: refund it', 'Use this if your payment records show the money arrived. Continue?'),
+      can('payments') && o.status === 'paid' && o.dispatch !== 'out' && !o.fulfilledAt && o.dispatch !== 'delivered' && run(o, 'refund-restock', 'Refund and put back in stock', 'Start a refund and put the item back in stock? The money is sent back afterwards.'),
+      can('payments') && o.status === 'paid' && o.dispatch !== 'out' && run(o, 'refund', 'Refund, do not restock', 'Start a refund WITHOUT putting the item back in stock (for an item that was delivered or damaged)?'),
       can('payments') && o.status === 'refund_due' && run(o, 'refunded', 'I have refunded it', 'Confirm you sent the money back?')))));
   show(h('h1', {}, 'Orders'), h('p', { class: 'muted' }, 'Only a payment confirmed by the payment company can mark an order paid.'), h('h2', {}, `Needs action (${open.length})`), list(open), h('h2', {}, 'Other recent orders'), list(recent));
   };

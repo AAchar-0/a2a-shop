@@ -5,7 +5,7 @@ import { staff, owner, audit, needs, can, checkRole, ROLES, GROUPS } from '../au
 import { limit } from '../security/http.js';
 import * as v from '../security/validate.js';
 import { productImages } from '../images.js';
-import { closeOrder, recheck, markRefundDue, postMessage } from '../orders.js';
+import { closeOrder, recheck, markRefundDue, refundOrder, markRefunded, postMessage } from '../orders.js';
 import { openStream, publish } from '../events.js';
 import { imageUrl, threadMessages, afterParam } from './shop.js';
 import { getRates } from '../rates.js';
@@ -246,8 +246,10 @@ admin.post('/api/admin/orders/:id/:action', needs('delivery', 'payments'), limit
     if (!(await markRefundDue(orderId))) throw changed();
   } else if (action === 'fulfil') {
     if (!(await query(`UPDATE orders SET fulfilled_at = now() WHERE id = $1 AND status = 'paid' AND fulfilled_at IS NULL`, [orderId])).rowCount) throw changed();
+  } else if (action === 'refund' || action === 'refund-restock') {
+    if (!(await refundOrder(orderId, { restock: action === 'refund-restock' }))) throw changed();
   } else if (action === 'refunded') {
-    if (!(await query(`UPDATE orders SET status = 'refunded' WHERE id = $1 AND status = 'refund_due'`, [orderId])).rowCount) throw changed();
+    if (!(await markRefunded(orderId))) throw changed();
   } else throw new v.HttpError(404, 'Not found');
   await audit(req, `order.${action}`, orderId);
   res.json({ result });
