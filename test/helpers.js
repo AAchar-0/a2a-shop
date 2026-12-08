@@ -4,7 +4,9 @@ import { existsSync } from 'node:fs';
 
 // A fake Paystack lives on the same fake server: ps.paid maps a reference to what Paystack would say about it.
 const ps = { inits: [], paid: new Map(), fail: null };
-const mpesa = { ps, query: { ResultCode: '0' }, push: null, pushes: [], server: null,
+// Fake map-search services: places.nominatim / places.photon map a search text to an answer; asked lists every search made.
+const places = { nominatim: new Map(), photon: new Map(), asked: [], refuse: null };
+const mpesa = { ps, places, query: { ResultCode: '0' }, push: null, pushes: [], server: null,
   rates: { result: 'success', rates: { USD: 1 / 130, GBP: 1 / 170 } } };
 mpesa.server = http.createServer((req, res) => {
   let body = '';
@@ -13,6 +15,16 @@ mpesa.server = http.createServer((req, res) => {
     const send = (s, d) => { res.writeHead(s, { 'content-type': 'application/json' }); res.end(JSON.stringify(d)); };
     if (req.url === '/rates') return send(200, mpesa.rates); // made-up exchange rates
     if (req.url.startsWith('/oauth')) return send(200, { access_token: 't', expires_in: '3599' });
+    if (req.url.startsWith('/search?') || req.url.startsWith('/api/?')) {
+      const u = new URL(req.url, 'http://x');
+      const q = u.searchParams.get('q');
+      const which = req.url.startsWith('/search?') ? 'nominatim' : 'photon';
+      places.asked.push(`${which}:${q}`);
+      if (places.refuse) return send(places.refuse, {});
+      const hit = places[which].get(q);
+      if (which === 'nominatim') return send(200, hit ? [hit] : []);
+      return send(200, { features: hit ? [hit] : [] });
+    }
     if (req.url === '/transaction/initialize') {
       if (ps.fail) return send(...ps.fail);
       const b = JSON.parse(body);
@@ -98,6 +110,7 @@ Object.assign(process.env, {
   DATABASE_URL: testUrl, APP_KEY: Buffer.alloc(32, 7).toString('base64'), REQUIRE_VERIFIED_EMAIL: 'false', TRUST_PROXY_HOPS: '0', ACCESS_LOG_FILE: '', SOLD_OUT_DAYS: '3', MPESA_ENV: 'sandbox', MPESA_TILL: '',
   MPESA_BASE_URL: `http://127.0.0.1:${mpesa.server.address().port}`,
   RATES_URL: `http://127.0.0.1:${mpesa.server.address().port}/rates`,
+  PLACE_NOMINATIM_URL: `http://127.0.0.1:${mpesa.server.address().port}`, PLACE_PHOTON_URL: `http://127.0.0.1:${mpesa.server.address().port}`,
   MPESA_CONSUMER_KEY: 'k', MPESA_CONSUMER_SECRET: 's', MPESA_SHORTCODE: '174379', MPESA_PASSKEY: 'p',
   MPESA_CALLBACK_SECRET: 'test-callback-secret-0123456789',
   INVENTORY_URL: `http://127.0.0.1:${inventory.server.address().port}`, INVENTORY_USER: 'shop-service', INVENTORY_PASSWORD: INV_PASSWORD,

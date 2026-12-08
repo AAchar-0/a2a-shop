@@ -38,20 +38,84 @@ bell('/api/admin/notifications', [staff]);
 const placeCache = new Map();
 // A place the customer typed: where it is on the map, so they get the same preview as with their live location.
 const searchCache = new Map();
+const UA = () => ({ 'user-agent': `A2AShop/1.0 (${config.publicUrl})`, 'accept-language': 'en' });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// OpenStreetMap's free service allows about one question a second, so ours are spaced out (and skipped if the queue is long).
+let nextSlot = 0;
+async function slot() {
+  const wait = Math.max(0, nextSlot - Date.now());
+  if (wait > 6000) return false;
+  nextSlot = Math.max(Date.now(), nextSlot) + config.place.gapMs;
+  if (wait) await sleep(wait);
+  return true;
+}
+const NAMED = /\b(school|academy|campus|university|college|institute|hospital|clinic|church|mosque|mall|market|stage|stage|hotel|plaza|estate|sacco|bank|station|centre|center|apartments?|gardens?|court|towers?|stadium|airport|polytechnic)\b/i;
+// People write places in many orders ("Kawangware, Daggoreti Road, Highpeak Preparatory Academy"), and the search wants one
+// matching name. So if the text as written finds nothing, other forms of the same text are tried: reversed, and the named place
+// (a school, campus...) alone or with each other part.
+export function placeVariants(text) {
+  const t = text.replace(/\s+/g, ' ').trim();
+  const parts = t.split(',').map((s) => s.trim()).filter(Boolean);
+  const out = [t];
+  if (parts.length > 1) {
+    out.push([...parts].reverse().join(', '));
+    const named = parts.filter((p) => NAMED.test(p));
+    for (const n of named.length ? named : [parts.reduce((a, b) => (b.length > a.length ? b : a))]) {
+      out.push(n);
+      for (const other of parts.filter((p) => p !== n).slice(0, 2)) out.push(`${n}, ${other}`);
+    }
+  } else if (NAMED.test(t) && !/kenya/i.test(t)) out.push(`${t}, Kenya`);
+  return [...new Set(out.map((s) => s.slice(0, 200)))].slice(0, 5);
+}
+const rounded = (n) => Number(Number(n).toFixed(6));
+async function nominatimSearch(q, cc, stat) {
+  if (!(await slot())) { stat.skipped = true; return null; }
+  try {
+    const r = await fetch(`${config.place.nominatim}/search?format=jsonv2&limit=3&addressdetails=1&countrycodes=${cc}&q=${encodeURIComponent(q)}`, { headers: UA(), signal: AbortSignal.timeout(4000) });
+    if (!r.ok) { stat.refused = r.status; console.error(`place search (nominatim) answered ${r.status}`); return null; }
+    stat.answered = true;
+    const [h1] = await r.json();
+    return h1 ? { found: true, lat: rounded(h1.lat), lon: rounded(h1.lon), name: String(h1.display_name || '').split(',').slice(0, 3).join(',').slice(0, 120), specific: Number(h1.place_rank) >= 28 } : null;
+  } catch (e) { stat.refused ||= 'error'; console.error(`place search (nominatim): ${e.message}`); return null; }
+}
+// Photon forgives spelling mistakes and word breaks ("Highpeak" or "High Peak"). It is the second try.
+const SPECIFIC_KEYS = new Set(['amenity', 'building', 'shop', 'tourism', 'office', 'leisure', 'craft', 'healthcare', 'historic', 'man_made', 'aeroway', 'railway']);
+async function photonSearch(q, cc, stat) {
+  try {
+    const r = await fetch(`${config.place.photon}/api/?q=${encodeURIComponent(q)}&limit=5&lang=en&lat=-1.2921&lon=36.8219`, { headers: UA(), signal: AbortSignal.timeout(4000) });
+    if (!r.ok) { stat.refused = r.status; console.error(`place search (photon) answered ${r.status}`); return null; }
+    stat.answered = true;
+    const hit2 = ((await r.json()).features || []).find((f) => String(f.properties?.countrycode || '').toLowerCase() === cc && Array.isArray(f.geometry?.coordinates));
+    if (!hit2) return null;
+    const p = hit2.properties;
+    const [lon, lat] = hit2.geometry.coordinates;
+    return { found: true, lat: rounded(lat), lon: rounded(lon), name: [p.name, p.street, p.district || p.locality, p.city].filter(Boolean).slice(0, 3).join(', ').slice(0, 120) || 'That place', specific: SPECIFIC_KEYS.has(p.osm_key) || Boolean(p.housenumber) };
+  } catch (e) { stat.refused ||= 'error'; console.error(`place search (photon): ${e.message}`); return null; }
+}
 async function findTyped(req, res) {
   const text = v.str(req.query.q, 'Place', { min: 3, max: 300 });
   const cc = /^[a-z]{2}$/i.test(req.query.cc || '') ? req.query.cc.toLowerCase() : 'ke';
   const key = `${cc}:${text.toLowerCase()}`;
   if (searchCache.has(key)) return res.json(searchCache.get(key));
   let found = { found: false };
-  if (process.env.NODE_ENV !== 'test') {
-    try {
-      await hit('place-global', 50, 60);
-      const r = await fetch(`https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&addressdetails=1&countrycodes=${cc}&q=${encodeURIComponent(text)}`,
-        { headers: { 'user-agent': `A2AShop/1.0 (${config.publicUrl})`, 'accept-language': 'en' }, signal: AbortSignal.timeout(4000) });
-      const [hit1] = r.ok ? await r.json() : [];
-      if (hit1) found = { found: true, lat: Number(Number(hit1.lat).toFixed(6)), lon: Number(Number(hit1.lon).toFixed(6)), name: String(hit1.display_name || '').split(',').slice(0, 3).join(',').slice(0, 120), specific: Number(hit1.place_rank) >= 28 };
-    } catch { /* not found: the customer can still use the written details */ }
+  const stat = {};
+  if (config.place.enabled) {
+    const allowed = await hit('place-global', 60, 60).then(() => true, () => false); // stays under the free services' fair-use limits
+    if (!allowed) stat.skipped = true;
+    const deadline = Date.now() + 12_000;
+    const variants = placeVariants(text);
+    for (const q of allowed ? variants.slice(0, 3) : []) {
+      if (Date.now() > deadline) break;
+      found = (await nominatimSearch(q, cc, stat)) || found;
+      if (found.found) break;
+    }
+    // The second service gets the text as written, then the named place alone.
+    for (const q of allowed ? [variants[0], variants[2] || variants[1]].filter((q, i, a) => q && a.indexOf(q) === i) : []) {
+      if (found.found || Date.now() > deadline) break;
+      found = (await photonSearch(q, cc, stat)) || found;
+    }
+    // "busy" means the services themselves failed (blocked, slow), which is different from "no such place".
+    if (!found.found && !stat.answered && (stat.refused || stat.skipped)) found = { found: false, busy: true };
   }
   if (searchCache.size > 500) searchCache.clear();
   if (found.found) searchCache.set(key, found);
@@ -64,11 +128,12 @@ delivery.get('/api/place', client, limit('place', 20, 60), async (req, res) => {
   const key = `${lat.toFixed(4)},${lon.toFixed(4)}`;
   if (placeCache.has(key)) return res.json(placeCache.get(key));
   let name = null, specific = false;
-  if (process.env.NODE_ENV !== 'test') {
+  if (config.place.enabled) {
     try {
-      await hit('place-global', 50, 60); // stays under the free service's fair-use limit
-      const r = await fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=18&lat=${lat}&lon=${lon}`,
-        { headers: { 'user-agent': `A2AShop/1.0 (${config.publicUrl})`, 'accept-language': 'en' }, signal: AbortSignal.timeout(4000) });
+      await hit('place-global', 60, 60); // stays under the free service's fair-use limit
+      if (!(await slot())) throw new Error('busy');
+      const r = await fetch(`${config.place.nominatim}/reverse?format=jsonv2&zoom=18&lat=${lat}&lon=${lon}`,
+        { headers: UA(), signal: AbortSignal.timeout(4000) });
       if (r.ok) {
         const j = await r.json();
         const a = j.address || {};

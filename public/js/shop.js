@@ -246,6 +246,7 @@ function deliveryPicker({ delivery = '', location: start = null, onState = () =>
   let location = start;
   let pinned = false; // true once the customer chose the spot on the map (or the phone gave a precise one)
   let map = null;
+  let browsing = false; // the map is open for tapping a spot, though nothing was found
   let cc = '';
   const saved = session.user?.address;
   const savedLine = addressLine(saved);
@@ -278,7 +279,7 @@ function deliveryPicker({ delivery = '', location: start = null, onState = () =>
     done.hidden = !confirmed;
     none.setAttribute('aria-pressed', String(state === 'none'));
     none.classList.toggle('chosen', state === 'none');
-    preview.hidden = !location || state === 'none';
+    preview.hidden = (!location && !browsing) || state === 'none';
     onState(state === 'confirmed' || state === 'none');
   }
   // Show the pin on the interactive map. A pin that is not exact opens the big map and asks for a closer spot.
@@ -305,19 +306,34 @@ function deliveryPicker({ delivery = '', location: start = null, onState = () =>
     idle(find);
     location = r.found ? { lat: r.lat, lon: r.lon } : null;
     pinned = false;
+    browsing = false;
     state = 'previewing';
     preview.replaceChildren();
     if (location) {
       show(location.lat, location.lon, r.specific ? `Found: ${r.name}. Check it, then confirm.` : `Found: ${r.name}. That is a general place, not an exact spot. Tap the map where the order should go, then confirm.`, r.specific ? 17 : 15);
       if (!r.specific) map.enlarge();
-    } else said.textContent = 'We could not find that on the map. Try a nearby landmark, or confirm to use your written details.';
+    } else if ((cc || 'ke') === 'ke') {
+      // Nothing matched, so the map opens on Nairobi: tap the exact spot, or confirm to use the written details alone.
+      browsing = true;
+      show(-1.2921, 36.8219, r.busy ? 'The place search is busy right now. Tap the map on your exact spot, or confirm to use your written details.'
+        : 'We could not find that name. Tap the map on your exact spot, or confirm to use your written details.', 11);
+      map.enlarge();
+    } else said.textContent = r.busy ? 'The place search is busy right now. Try again in a minute, or confirm to use your written details.' : 'We could not find that on the map. Try a nearby landmark, or confirm to use your written details.';
     draw();
   }
   function locate() {
     busy(live, 'Finding your location…');
-    const failed = () => { idle(live, 'Try location again'); said.textContent = 'We could not get your location. Allow location in your browser and try again, or type the place and press Enter.'; };
+    const failed = (err) => {
+      idle(live, 'Try location again');
+      said.textContent = err?.code === 1
+        ? 'Location is blocked for this site. Click the padlock (or location) icon at the left of the address bar, open Site settings, set Location to Allow, then press the button again. In the browser\'s pop-up, choose "Allow while visiting the site" or "Allow this time". Or type the place and press Enter.'
+        : err?.code === 2 ? 'Your computer could not work out where it is. Turn on location in your system settings (on Windows: Settings, Privacy and security, Location), then try again, or type the place and press Enter.'
+          : err?.code === 3 ? 'Finding your location took too long. Try again, or type the place and press Enter.'
+            : 'We could not get your location. Allow location in your browser and try again, or type the place and press Enter.';
+    };
     if (!navigator.geolocation) return failed();
     navigator.geolocation.getCurrentPosition(async ({ coords }) => {
+      browsing = false;
       const lat = Number(coords.latitude.toFixed(6));
       const lon = Number(coords.longitude.toFixed(6));
       location = { lat, lon };
@@ -354,7 +370,7 @@ function deliveryPicker({ delivery = '', location: start = null, onState = () =>
   }
   area.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); lookup(); } });
   area.addEventListener('input', () => {
-    if (state === 'previewing' && !pinned) { location = null; preview.replaceChildren(); said.textContent = 'Press Enter to see this place on the map, or confirm to use the written details.'; draw(); }
+    if (state === 'previewing' && !pinned) { location = null; browsing = false; preview.replaceChildren(); said.textContent = 'Press Enter to see this place on the map, or confirm to use the written details.'; draw(); }
     if (state === 'none') { state = 'typing'; said.textContent = ''; draw(); }
   });
   if (start || (saveMode && delivery)) { state = 'confirmed'; said.textContent = ''; if (start) preview.replaceChildren(mapBox(start.lat, start.lon), locationLinks(start.lat, start.lon)); }

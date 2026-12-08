@@ -1346,3 +1346,46 @@ test('paystack: card, M-Pesa and bank on one page; only a confirmed, matching pa
     Object.assign(app.config.paystack, { secretKey: was.secretKey, webhookSecret: was.webhookSecret, baseUrl: was.baseUrl });
   }
 });
+
+test('place search: a place written in a different order is still found, a second service forgives spelling, a blocked service is reported as busy', async () => {
+  const { placeVariants } = await import('../src/routes/delivery.js');
+  const pl = app.mpesa.places;
+  app.config.place.enabled = true;
+  try {
+    const lou2 = await client('lou2');
+    const ask = async (q) => (await lou2.get(`/api/place?q=${encodeURIComponent(q)}`)).data;
+    assert.deepEqual(placeVariants('Kawangware, Daggoreti Road, Highpeak Preparatory Academy').slice(0, 3),
+      ['Kawangware, Daggoreti Road, Highpeak Preparatory Academy', 'Highpeak Preparatory Academy, Daggoreti Road, Kawangware', 'Highpeak Preparatory Academy']);
+    assert.deepEqual(placeVariants('Alliance Girls High School'), ['Alliance Girls High School', 'Alliance Girls High School, Kenya']);
+
+    // 1. As written nothing matches, but the school's name alone does.
+    pl.nominatim.set('Highpeak Preparatory Academy', { lat: '-1.2800001', lon: '36.7400001', place_rank: 30, display_name: 'Highpeak Preparatory Academy, Daggoreti Road, Kawangware, Nairobi' });
+    const a = await ask('Kawangware, Daggoreti Road, Highpeak Preparatory Academy');
+    assert.equal(a.found, true);
+    assert.equal(a.specific, true);
+    assert.ok(a.name.startsWith('Highpeak Preparatory Academy'));
+    assert.equal(pl.asked.some((s) => s.startsWith('photon:')), false, 'the second service was not needed');
+
+    // 2. The first service knows nothing; the second forgives the spelling.
+    pl.asked.length = 0;
+    pl.photon.set('Alliance Boys High Scool', { properties: { name: 'Alliance Boys High School', city: 'Kikuyu', countrycode: 'KE', osm_key: 'amenity' }, geometry: { coordinates: [36.65, -1.25] } });
+    const b = await ask('Alliance Boys High Scool');
+    assert.deepEqual([b.found, b.lat, b.lon, b.specific], [true, -1.25, 36.65, true]);
+    assert.match(b.name, /Alliance Boys High School/);
+    // A result from another country is not used.
+    pl.photon.set('Elsewhere Academy', { properties: { name: 'Elsewhere Academy', countrycode: 'UG', osm_key: 'amenity' }, geometry: { coordinates: [32.5, 0.3] } });
+    assert.deepEqual(await ask('Elsewhere Academy'), { found: false });
+
+    // 3. Both services answer with nothing: no such place. Both refuse us: busy (a different thing).
+    assert.deepEqual(await ask('Nowhere Special Road'), { found: false });
+    pl.refuse = 403;
+    assert.deepEqual(await ask('Another Unknown Road'), { found: false, busy: true });
+    pl.refuse = null;
+    // A failed answer was not remembered, so the next try works.
+    pl.nominatim.set('Another Unknown Road', { lat: '-1.3', lon: '36.8', place_rank: 26, display_name: 'Another Unknown Road, Nairobi' });
+    const c = await ask('Another Unknown Road');
+    assert.deepEqual([c.found, c.specific], [true, false]);
+  } finally {
+    app.config.place.enabled = false;
+  }
+});
