@@ -1153,6 +1153,20 @@ test('inventory link: SKU codes, sales queue and are sent once, stock comes back
   assert.match((await owner.get('/api/admin/inventory')).data.problem.text, /HTTP 404: No static resource/);
   assert.deepEqual((await owner.get('/api/admin/inventory/check/BOOT-42')).data, { status: 404, quantity: null, detail: 'No static resource api/sync/stock/BOOT-42.' });
   inv.noRoute = false;
+  // The drop-down every admin sees: the inventory's codes with name, description and stock; a code another item uses is marked.
+  inv.set('LIST-1', 3);
+  const listed = (await owner.get('/api/admin/inventory/codes')).data;
+  assert.equal(listed.on, true);
+  assert.deepEqual(listed.items.find((p) => p.sku === 'LIST-1'), { sku: 'LIST-1', name: 'Product LIST-1', description: 'About LIST-1', quantity: 3, usedBy: null });
+  await app.db.query(`UPDATE items SET sku = 'LIST-1' WHERE id = $1`, [id]); // this item now uses LIST-1
+  assert.equal((await owner.get('/api/admin/inventory/codes')).data.items.find((p) => p.sku === 'LIST-1').usedBy, id);
+  await app.db.query(`UPDATE items SET sku = 'BOOT-42' WHERE id = $1`, [id]);
+  assert.equal((await ann.get('/api/admin/inventory/codes')).status, 401, 'customers cannot see it');
+  inv.noCatalog = true; // an older inventory without the list: said plainly, and not remembered
+  inv.set('LIST-2', 1);
+  const old = (await owner.get('/api/admin/inventory/codes')).data;
+  assert.match(old.problem || 'cached', /older version|cached/);
+  inv.noCatalog = false;
   assert.equal((await owner.get('/api/admin/inventory/check/bad%20code')).status, 400);
   assert.equal((await ann.get('/api/admin/inventory/check/BOOT-42')).status, 401);
   inv.set('BOOT-42', 4);

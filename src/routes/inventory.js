@@ -1,8 +1,9 @@
 // Linking items to the inventory (by SKU, the shop's own product code) and watching the link.
 import { Router } from 'express';
-import { query } from '../db.js';
-import { needs, owner, audit, VIEW_ONLY_MESSAGE } from '../auth.js';
-import { inventoryStatus, inventoryOn, pullOne, probe } from '../inventory.js';
+import { query, many } from '../db.js';
+import { needs, owner, staff, audit, VIEW_ONLY_MESSAGE } from '../auth.js';
+import { limit } from '../security/http.js';
+import { inventoryStatus, inventoryOn, pullOne, probe, catalog } from '../inventory.js';
 import * as v from '../security/validate.js';
 
 export const inventory = Router();
@@ -26,6 +27,13 @@ inventory.put('/api/admin/items/:id/sku', needs('items'), async (req, res) => {
 
 // The main admin sees whether the link is on, what waits to be sent, and what needs a person.
 inventory.get('/api/admin/inventory', owner, async (req, res) => res.json(await inventoryStatus()));
+// The codes that exist in the inventory, for the drop-down every admin sees when defining an item. "usedBy" is the shop item that
+// already uses a code, because one inventory product must not be sold from two shop items.
+inventory.get('/api/admin/inventory/codes', staff, limit('inv-codes', 40, 60), async (req, res) => {
+  const list = await catalog();
+  const used = new Map((await many('SELECT id, sku FROM items WHERE sku IS NOT NULL')).map((r) => [r.sku, r.id]));
+  res.json({ ...list, items: list.items.map((p) => ({ ...p, usedBy: used.get(p.sku) ?? null })) });
+});
 inventory.get('/api/admin/inventory/check/:sku', owner, async (req, res) => {
   const sku = String(req.params.sku);
   if (!/^[A-Za-z0-9_.-]{1,40}$/.test(sku)) throw new v.HttpError(400, 'The inventory code may use letters, digits, dot, dash and underscore only.');

@@ -79,6 +79,10 @@ inventory.server = http.createServer((req, res) => {
       inventory.set(m.sku, left);
       return send(201, { resultingQuantity: left, reference: m.reference });
     }
+    if (url.pathname === '/api/sync/catalog') {
+      if (inventory.noCatalog) return send(404, { title: 'Not Found', detail: 'No static resource api/sync/catalog.' });
+      return send(200, { items: [...inventory.products].map(([sku, quantity]) => ({ sku, name: `Product ${sku}`, description: `About ${sku}`, quantity })), more: false });
+    }
     const stockOf = url.pathname.match(/^\/api\/sync\/stock\/(.+)$/);
     if (stockOf) {
       const sku = decodeURIComponent(stockOf[1]);

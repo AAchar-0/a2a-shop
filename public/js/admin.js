@@ -212,6 +212,46 @@ async function items() {
   await load();
 }
 
+// Choosing an inventory code: a drop-down of the products that already exist in the inventory (name, description and stock are
+// shown when one is picked), or a new code written by hand. The chosen code travels in the field called "sku".
+function codePicker(current, { itemId = null, onPick = () => {} } = {}) {
+  const typed = h('input', { name: 'sku', maxlength: '40', value: current || '', hidden: true, placeholder: 'For example SHOE-42-BLACK', 'aria-label': 'New inventory code' });
+  const pick = h('select', { id: 'sku-pick', 'aria-label': 'Inventory code' }, h('option', { value: '' }, 'No inventory link'));
+  const info = h('div', { class: 'hint', role: 'status' });
+  let items = [];
+  const describe = (p) => { info.replaceChildren(h('strong', {}, p.name || p.sku), p.description && h('div', {}, p.description), h('div', {}, `${p.quantity} in stock in the inventory. The shop copies this number.`)); };
+  const unknown = 'This code is not in the inventory yet. Customers will see "out of stock" until the product is added there.';
+  function choose(value) {
+    if (value === '__new') {
+      if (items.some((x) => x.sku === typed.value)) typed.value = ''; // a code picked a moment ago is not a new one
+      typed.hidden = false; typed.focus(); info.textContent = typed.value.trim() ? unknown : 'Write the new code. It must match the code you create in the inventory.'; onPick(null);
+      return;
+    }
+    typed.hidden = true;
+    const p = items.find((x) => x.sku === value);
+    typed.value = p ? p.sku : '';
+    if (p) { describe(p); onPick(p); } else { info.textContent = ''; onPick(null); }
+  }
+  pick.addEventListener('change', () => choose(pick.value));
+  typed.addEventListener('input', () => {
+    const p = items.find((x) => x.sku === typed.value.trim());
+    if (p) { pick.value = p.sku; choose(p.sku); } else info.textContent = typed.value.trim() ? unknown : 'Write the new code. It must match the code you create in the inventory.';
+  });
+  const el = h('div', {}, h('label', { for: 'sku-pick' }, 'Inventory code'), pick, typed, info);
+  api('/api/admin/inventory/codes').then((r) => {
+    if (!r.on) { pick.hidden = true; typed.hidden = false; info.textContent = 'The inventory link is off, so a code cannot be checked yet.'; return; }
+    items = r.items;
+    for (const p of items) {
+      const mine = p.usedBy !== null && String(p.usedBy) !== String(itemId);
+      pick.append(h('option', { value: p.sku, disabled: mine }, `${p.sku} · ${p.name}${mine ? ' (used by another item)' : ` (${p.quantity} in stock)`}`));
+    }
+    pick.append(h('option', { value: '__new' }, 'A new code…'));
+    if (r.problem) info.textContent = r.problem;
+    if (current) { if (items.some((p) => p.sku === current)) { pick.value = current; choose(current); } else { pick.value = '__new'; typed.hidden = false; info.textContent = unknown; } }
+  }).catch(() => { pick.hidden = true; typed.hidden = false; info.textContent = 'The list of inventory codes could not be loaded. You can still write a code.'; });
+  return { el };
+}
+
 async function item(arg) {
   const categories = await api('/api/categories');
   if (!categories.length) {
@@ -225,6 +265,13 @@ async function item(arg) {
   // (Changes saved before prices had a currency are in shillings.)
   if (waiting) { const { by, ...fields } = waiting; Object.assign(data, { currency: 'KES', amount: null }, fields); }
   const price = await priceField(data);
+  const canLink = isNew && !session.user.viewOnly;
+  const picker2 = canLink && codePicker('', { onPick: (p) => {
+    const q = details.elements.stock; // a code from the inventory sets the quantity, which then cannot be changed here
+    if (!q) return;
+    q.readOnly = Boolean(p);
+    if (p) q.value = p.quantity;
+  } });
   const first = isNew && h('input', { id: 'photos', type: 'file', multiple: true, required: true, accept: 'image/jpeg,image/png,image/webp' });
   const details = form([
     field('Category', 'categoryId', { tag: 'select', options: categories.map((c) => [c.id, c.name]), value: String(data.categoryId) }),
@@ -237,11 +284,13 @@ async function item(arg) {
     isNew && [h('label', { for: 'photos' }, 'Photos (at least one is required)'), first],
     field('Mode of delivery', 'deliveryMode', { tag: 'select', options: [['physical', 'Physical (we deliver it)'], ['online', 'Online (a website, file or service)']], value: data.deliveryMode || 'physical',
       hint: 'For online items, customers are not asked for delivery details.' }),
+    picker2 && picker2.el,
     field('Quantity', 'stock', data.sku ? { type: 'number', required: true, min: '0', value: data.stock, readonly: true, hint: 'This item is linked to the inventory, so its stock comes from there. Change it in the inventory.' }
       : { type: 'number', required: true, min: '0', value: data.stock }),
     field('Visibility', 'status', { tag: 'select', options: [['draft', 'Draft (hidden)'], ['published', 'Published (customers see it)']], value: data.status === 'published' ? 'published' : 'draft' }),
   ], isNew ? 'Create item' : 'Save changes', async (f) => {
-    const body = { ...f, categoryId: Number(f.categoryId), price: Number(f.price), stock: Number(f.stock), version: data.version };
+    const { sku: code = '', ...rest } = f;
+    const body = { ...rest, categoryId: Number(rest.categoryId), price: Number(rest.price), stock: Number(rest.stock), version: data.version };
     if (isNew) {
       // Saved as a draft first, then the photos go up, then it is published if that was chosen.
       // (A view only admin's wish to publish is simply recorded by the server.)
@@ -255,6 +304,11 @@ async function item(arg) {
           toast('Published successfully');
         } else if (!created.held) toast('Saved successfully');
         if (created.held) alert(created.held);
+        // Linked last, because linking copies the inventory's stock into the item and changes its version.
+        if (canLink && code.trim()) {
+          const r = await api(`/api/admin/items/${created.id}/sku`, { method: 'PUT', body: { sku: code.trim() } });
+          if (r?.found === false) alert('The item was saved. That code is not in the inventory yet, so customers will see "out of stock" until it is added there.');
+        }
       } catch (err) { alert(`The item was saved as a draft, but: ${err.message}`); }
       return go(`#/item/${created.id}`);
     }
@@ -298,8 +352,8 @@ async function item(arg) {
       toast(data.hideRating ? 'Rating is now shown' : 'Rating is now hidden'); await route();
     }, 'second'));
   const skuForm = !isNew && !session.user.viewOnly && h('div', { class: 'panel' }, h('h2', {}, 'Inventory link'),
-    h('p', { class: 'muted' }, 'Type this item\'s code from your inventory (its SKU) to link it. Once linked, the inventory decides how many are in stock, and every paid order takes one out of it. Leave it empty if the inventory does not track this item.'),
-    form(field('Inventory code (SKU)', 'sku', { maxlength: '40', value: data.sku || '' }), 'Save code', async (f) => {
+    h('p', { class: 'muted' }, 'Choose this item\'s code from your inventory (its SKU), or write a new one, to link it. Once linked, the inventory decides how many are in stock, and every paid order takes one out of it. Leave it empty if the inventory does not track this item.'),
+    form(codePicker(data.sku || '', { itemId: data.id }).el, 'Save code', async (f) => {
       const r = await api(`/api/admin/items/${arg}/sku`, { method: 'PUT', body: { sku: f.sku.trim() } });
       if (r?.found === false) toast('Saved. The inventory has no product with this code yet, so the stock did not change.');
       else if (r?.found) { toast(`Linked. The stock is now ${r.quantity}, from the inventory.`); await route(); }

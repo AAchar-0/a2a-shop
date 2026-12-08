@@ -53,7 +53,7 @@ export async function ensureInStock(itemIds) {
     // The exact answer is kept for the main admin, so a problem on the inventory's side can be found without guessing.
     if (res.status === 404 && /^No product with SKU/.test(String(res.data?.detail))) {
       await note(`The inventory has no product with the code "${sku}". Check that it is spelled exactly the same there.`);
-      throw new HttpError(409, `Sorry, "${title}" is not available right now.`);
+      throw new HttpError(409, `Sorry, "${title}" is out of stock`);
     }
     if (res.status !== 200 || !Number.isInteger(res.data?.quantity)) {
       await note(`Asking the inventory about "${sku}" got HTTP ${res.status}: ${String(res.data?.detail || res.data?.message || res.data?.error || 'no message').slice(0, 160)}`);
@@ -64,6 +64,34 @@ export async function ensureInStock(itemIds) {
     if (res.data.quantity - waiting < 1) throw new HttpError(409, `Sorry, "${title}" is out of stock`);
   }
   await query(`DELETE FROM inventory_sync WHERE key = 'stock_problem'`); // the check works again
+}
+
+// The inventory's list of products (code, name, description, stock) for the code drop-down, kept for 30 seconds so many admins
+// opening an item cost the inventory one question, not many.
+let catalogCache = null;
+export async function catalog() {
+  if (!inventoryOn()) return { on: false, items: [] };
+  if (catalogCache && Date.now() - catalogCache.at < 30_000) return catalogCache.value;
+  let value;
+  try {
+    const items = [];
+    for (let page = 0; page < 5; page++) { // up to 1000 products
+      const res = await call(`/api/sync/catalog?page=${page}&size=200`);
+      if (res.status !== 200 || !Array.isArray(res.data?.items)) {
+        value = { on: true, items: [], problem: res.status === 404 ? 'The inventory is an older version that cannot list its codes. Update the inventory, then try again.' : `The inventory could not list its codes (HTTP ${res.status}).` };
+        break;
+      }
+      for (const p of res.data.items) {
+        if (typeof p.sku === 'string' && /^[A-Za-z0-9_.-]{1,40}$/.test(p.sku) && Number.isInteger(p.quantity)) items.push({ sku: p.sku.slice(0, 40), name: String(p.name || '').slice(0, 120), description: String(p.description || '').slice(0, 300), quantity: p.quantity });
+      }
+      if (!res.data.more) break;
+    }
+    value ||= { on: true, items };
+  } catch (e) {
+    value = { on: true, items: [], problem: `The inventory could not be reached: ${String(e.message).slice(0, 120)}` };
+  }
+  if (!value.problem) catalogCache = { at: Date.now(), value }; // a failure is not remembered
+  return value;
 }
 
 // Asks the inventory about one code and reports exactly what it said (for the "Check now" box on the Inventory page).
