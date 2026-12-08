@@ -400,3 +400,31 @@ export function chatBox(messages, mineIsStaff, meId = null) {
   };
   return { box, refresh };
 }
+
+// ---------- tidy buttons ----------
+// Buttons that sit together get one size and room between them. The button keeps its size: it is the writing that shrinks to fit
+// (down to a small but readable size), never the button that grows. Icon buttons, tabs, chips and photo buttons are left alone.
+const LEAVE = '.qty-btn, .pw-toggle, .thumbs button, .chip, [role=tab], [role=menuitem], .icon-btn, [aria-pressed]';
+const isButton = (el) => (el.tagName === 'BUTTON' || (el.tagName === 'A' && el.classList.contains('button'))) && !el.matches(LEAVE) && !el.hidden;
+function fitText(b) {
+  b.style.fontSize = ''; b.style.whiteSpace = 'nowrap';
+  let size = parseFloat(getComputedStyle(b).fontSize);
+  while (b.scrollWidth > b.clientWidth + 1 && size > 11) { size -= 0.5; b.style.fontSize = `${size}px`; }
+  if (b.scrollWidth > b.clientWidth + 1) b.style.whiteSpace = 'normal'; // still too long at the smallest size: use two lines
+}
+function tidy(root = document) {
+  for (const el of root.querySelectorAll('.row, .actions, .btn-row')) {
+    if (el.closest('nav, .tabbar, .thumbs, .chips, .qty')) continue;
+    const buttons = [...el.children].filter(isButton);
+    if (buttons.length < 2) { buttons.forEach((b) => fitText(b)); continue; }
+    el.classList.add('btn-group');
+    buttons.forEach((b) => { b.classList.add('btn-in-group'); fitText(b); });
+  }
+}
+if (typeof document !== 'undefined') {
+  let queued = false;
+  const later = () => { if (queued) return; queued = true; requestAnimationFrame(() => { queued = false; try { tidy(); } catch { /* looks only */ } }); };
+  new MutationObserver(later).observe(document.documentElement, { childList: true, subtree: true }); // only added or removed parts, so fitting never re-triggers itself
+  window.addEventListener('resize', later);
+  later();
+}

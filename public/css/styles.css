@@ -349,3 +349,14 @@ button,.button{transition:translate .15s ease-out}
 .qty-row{display:flex;align-items:center;gap:.6rem;flex-wrap:wrap;margin:.4rem 0}
 .repeat-actions{flex-wrap:nowrap;align-items:stretch}
 .repeat-actions button{flex:1 1 0;min-width:0;padding:.4rem .5rem;font-size:.9rem}
+
+/* Smaller buttons with room around them. Buttons that sit together share one size and never touch. */
+button,.button{font-size:.82rem;padding:.3rem .7rem;line-height:1.2}
+.row{gap:.6rem}
+.row.actions,.btn-group{gap:.6rem;row-gap:.6rem}
+.btn-group>.btn-in-group{box-sizing:border-box;width:min(11.5rem,calc(50% - .3rem));height:2.4rem;padding:.2rem .5rem;display:inline-flex;align-items:center;justify-content:center;text-align:center;line-height:1.1;overflow:hidden;margin:0}
+.btn-group>.btn-in-group.grow{flex:0 0 auto}
+.list>li .row+.row,.panel .row+.row{margin-top:.5rem}
+.qty-sum{font-weight:600;white-space:nowrap}
+.qty-row .qty-sum{margin-left:.2rem}
+.list>li>div+div{margin-top:.5rem}

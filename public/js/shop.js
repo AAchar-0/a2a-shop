@@ -22,6 +22,9 @@ const dealsFor = (items) => priceWith(myOffers, items.map((i) => ({ id: i.id, ca
 const dealOf = (i) => dealsFor([i]).get(i.id);
 // Several of one item: each unit is priced on its own, with the same numbering the server uses (item number x 100 + its place).
 const expand = (items, qtyOf = () => 1) => items.flatMap((i) => Array.from({ length: qtyOf(i) }, (_, k) => ({ ...i, id: i.id * 100 + k })));
+// How many of each cart item the customer wants (kept while the page is open). The item page and the cart share it.
+const cartQty = new Map();
+const qtyOf = (i) => Math.min(Math.max(i.most || 1, 1), Math.max(1, cartQty.get(i.id) || 1));
 const totalOf = (items) => [...dealsFor(items).values()].reduce((n, d) => n + d.price, 0);
 const offerLeft = (deal) => myOffers.find((o) => o.id === deal.offerId)?.left ?? 0;
 let page = 0;        // changes on navigation, so old timers stop
@@ -200,14 +203,15 @@ async function item(id) {
   const online = data.deliveryMode === 'online';
   const inCart = session.user && !data.soldOut ? (await api('/api/cart')).some((i) => i.id === data.id) : false;
   const cartButton = () => (inCart ? h('a', { class: 'button ghost', href: '#/cart' }, 'In your cart: view cart')
-    : act('Add to cart', async () => { await api(`/api/cart/${data.id}`, { method: 'PUT' }); await drawNav(); await route(); }, 'second'));
+    : act('Add to cart', async () => { await api(`/api/cart/${data.id}`, { method: 'PUT' }); cartQty.set(data.id, qty); await drawNav(); await route(); }, 'second'));
   let action;
   let payButton = null;
   const picker = online ? null : deliveryPicker({ onState: (ok) => { if (payButton) payButton.hidden = !ok; } });
-  let qty = 1;
+  let qty = Math.min(Math.max(1, data.most), cartQty.get(data.id) || 1);
   const unitsTotal = () => totalOf(expand([data], () => qty));
-  const qtyUi = data.most > 1 ? stepper({ max: data.most, onChange: (n) => { qty = n; payButton.textContent = `Pay ${money(unitsTotal())}`; } }) : null;
-  const payForm = form([qtyUi && h('div', { class: 'qty-row' }, h('span', {}, 'Quantity'), qtyUi.el, data.most < 10 && h('span', { class: 'muted' }, `${data.most} left`)),
+  const sum = h('span', { class: 'qty-sum' }, `= ${money(unitsTotal())}`);
+  const qtyUi = stepper({ max: Math.max(1, data.most), value: qty, onChange: (n) => { qty = n; cartQty.set(data.id, n); sum.textContent = `= ${money(unitsTotal())}`; payButton.textContent = `Pay ${money(unitsTotal())}`; } });
+  const payForm = form([h('div', { class: 'qty-row' }, h('span', {}, 'Quantity'), qtyUi.el, sum, data.most < 10 && h('span', { class: 'muted' }, `${data.most} left`)),
     field(phoneLabel(), 'phone', { type: 'tel', required: true, placeholder: '0712 345 678', autocomplete: 'tel' }),
     online ? h('p', { class: 'muted' }, 'This item is sent to you online, so no delivery details are needed.') : picker.el],
   () => `Pay ${money(unitsTotal())}`, async (f) => {
@@ -428,10 +432,12 @@ const phoneLabel = () => (config.provider === 'paystack' ? 'Phone number (for de
 // Pay for one cart item or several at once: one phone number and one M-Pesa prompt for everything chosen.
 function checkout(items) {
   const deals = dealsFor(items);
-  const qtys = new Map(items.map((i) => [i.id, 1]));
+  const qtys = new Map(items.map((i) => [i.id, qtyOf(i)]));
   const total = () => totalOf(expand(items, (i) => qtys.get(i.id)));
   const totalLine = h('p', { class: 'price' }, `Total: ${money(total())}`);
   const refresh = () => { totalLine.textContent = `Total: ${money(total())}`; if (payButton) payButton.textContent = `Pay ${money(total())}`; };
+  const sums = new Map();
+  const lineSum = (i) => { if (!sums.has(i.id)) sums.set(i.id, h('span', { class: 'qty-sum' }, `= ${money(totalOf(expand([i], () => qtys.get(i.id))))}`)); return sums.get(i.id); };
   const physical = items.some((i) => i.mode !== 'online');
   const box = h('dialog', { class: 'confirm', 'aria-labelledby': 'checkout-title' });
   const close = () => { window.removeEventListener('hashchange', close); if (box.open) box.close(); box.remove(); };
@@ -454,7 +460,7 @@ function checkout(items) {
   payButton = pay.querySelector('button[type=submit]');
   payButton.hidden = Boolean(picker); // the Pay button appears once the location step is done
   box.append(h('h2', { id: 'checkout-title' }, config.provider === 'paystack' ? 'Pay by card, M-Pesa or bank' : 'Pay with M-Pesa'),
-    h('ul', { class: 'list' }, items.map((i) => h('li', { class: 'row' }, h('span', { class: 'grow' }, i.title), i.most > 1 && stepper({ max: i.most, label: `Quantity of ${i.title}`, onChange: (n) => { qtys.set(i.id, n); refresh(); } }).el, h('span', { class: 'price' }, deals.get(i.id).percent ? [h('s', { class: 'was' }, money(i.price)), ' ', money(deals.get(i.id).price)] : money(i.price))))),
+    h('ul', { class: 'list' }, items.map((i) => h('li', { class: 'row' }, h('span', { class: 'grow' }, i.title), stepper({ max: Math.max(1, i.most), value: qtys.get(i.id), label: `Quantity of ${i.title}`, onChange: (n) => { qtys.set(i.id, n); cartQty.set(i.id, n); lineSum(i).textContent = `= ${money(totalOf(expand([i], () => n)))}`; refresh(); } }).el, lineSum(i), h('span', { class: 'price' }, deals.get(i.id).percent ? [h('s', { class: 'was' }, money(i.price)), ' ', money(deals.get(i.id).price)] : money(i.price))))),
     totalLine,
     config.paymentsTestMode && h('p', { class: 'safety' }, 'Payments are running in test mode. No real money is taken and nothing is delivered yet.'),
     pay, h('div', { class: 'row actions' }, h('button', { type: 'button', class: 'ghost', onclick: close }, 'Cancel')));
@@ -468,14 +474,15 @@ async function cart() {
   const list = await api('/api/cart');
   const buyable = list.filter((i) => i.available);
   const picked = new Set();
-  const sum = totalOf; // offers are worked out for exactly the items being paid
+  const sum = (items) => totalOf(expand(items, qtyOf)); // offers are worked out for exactly the things being paid, every unit counted
+  const units = (items) => items.reduce((n, i) => n + qtyOf(i), 0);
   const shownDeals = dealsFor(buyable);
   // The total is always at the bottom. Tick items to pay for only those; otherwise pay for everything at once.
   const bar = h('div', { class: 'cart-bar' });
   const drawBar = () => {
     const chosen = buyable.filter((i) => picked.has(i.id));
     bar.replaceChildren(...[
-      h('div', { class: 'row' }, h('strong', { class: 'grow price' }, `Total: ${money(sum(buyable))}`), h('span', { class: 'muted' }, `${buyable.length} ${buyable.length === 1 ? 'item' : 'items'}`)),
+      h('div', { class: 'row' }, h('strong', { class: 'grow price' }, `Total: ${money(sum(buyable))}`), h('span', { class: 'muted' }, `${units(buyable)} ${units(buyable) === 1 ? 'item' : 'items'}`)),
       chosen.length > 0 && h('div', { class: 'muted' }, `Selected: ${money(sum(chosen))}`),
       config.payments
         ? h('div', { class: 'row' },
@@ -489,12 +496,14 @@ async function cart() {
   const rows = list.map((i) => {
     const box = h('input', { type: 'checkbox', disabled: !i.available, 'aria-label': `Select ${i.title}`,
       onchange: (e) => { if (e.target.checked) picked.add(i.id); else picked.delete(i.id); li.classList.toggle('picked', e.target.checked); drawBar(); } });
+    const rowSum = h('span', { class: 'qty-sum' }, `= ${money(totalOf(expand([i], qtyOf)))}`);
     const li = h('li', { class: 'row cart-row', onclick: (e) => { if (i.available && !e.target.closest('a, button, input, label')) box.click(); } },
       h('label', { class: 'pick' }, box),
       h('div', { class: 'cart-pic' }, i.image && h('img', { src: i.image, alt: '' })),
       h('div', { class: 'grow' }, h('a', { href: `#/item/${i.id}` }, i.title), h('div', { class: 'price' }, shownDeals.get(i.id)?.percent && i.available ? [h('s', { class: 'was' }, money(i.price)), ' ', money(shownDeals.get(i.id).price), h('span', { class: 'tag offer' }, `-${shownDeals.get(i.id).percent}%`)] : money(i.price)),
         !i.available && h('span', { class: 'tag' }, i.soldOut ? 'Out of stock' : 'No longer available')),
-      act('Remove', async () => { await api(`/api/cart/${i.id}`, { method: 'DELETE' }); await drawNav(); await route(); }));
+      i.available && h('div', { class: 'qty-row' }, stepper({ max: Math.max(1, i.most), value: qtyOf(i), label: `Quantity of ${i.title}`, onChange: (n) => { cartQty.set(i.id, n); rowSum.textContent = `= ${money(totalOf(expand([i], () => n)))}`; drawBar(); } }).el, rowSum),
+      act('Remove', async () => { await api(`/api/cart/${i.id}`, { method: 'DELETE' }); cartQty.delete(i.id); await drawNav(); await route(); }));
     return li;
   });
   if (buyable.length) { drawBar(); document.documentElement.classList.add('has-bar'); }
