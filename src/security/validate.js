@@ -1,6 +1,6 @@
 // Every value from the browser is checked here before it is used.
 export class HttpError extends Error {
-  constructor(status, message) { super(message); this.status = status; this.expose = true; }
+  constructor(status, message, extra) { super(message); this.status = status; this.expose = true; this.extra = extra; }
 }
 const bad = (m) => new HttpError(400, m);
 

@@ -91,7 +91,7 @@ shop.get('/api/items/:id', async (req, res) => {
     `SELECT i.id, i.title, i.description, CASE WHEN i.hide_rating THEN NULL ELSE (SELECT round(avg(r.rating), 1)::float FROM reviews r JOIN items s ON s.id = r.item_id WHERE s.category_id = i.category_id AND lower(s.title) = lower(i.title)) END AS rating,
             CASE WHEN i.hide_rating THEN 0 ELSE (SELECT count(*)::int FROM reviews r JOIN items s ON s.id = r.item_id WHERE s.category_id = i.category_id AND lower(s.title) = lower(i.title)) END AS ratings,
             i.price_kes AS price, ${SALE_SQL}, i.price_currency AS currency, i.price_amount::float AS amount, (i.stock = 0) AS "soldOut",
-            (i.stock > 0 AND i.stock = i.reserved) AS "onHold", c.id AS "categoryId", c.name AS category,
+            (i.stock > 0 AND i.stock = i.reserved) AS "onHold", least(greatest(i.stock - i.reserved, 0), ${config.repeat.maxQuantity})::int AS "most", c.id AS "categoryId", c.name AS category,
             i.action_label AS "actionLabel", i.action_url AS "actionUrl", i.delivery_mode AS "deliveryMode"
        FROM items i JOIN categories c ON c.id = i.category_id WHERE i.id = $1 AND ${VISIBLE()}`, [itemId]);
   if (!row) throw new v.HttpError(404, 'This item is no longer available');
@@ -162,7 +162,7 @@ shop.get('/media/item/:id/:variant', async (req, res) => {
 // ---------- shopping cart ----------
 shop.get('/api/cart', client, async (req, res) => {
   const rows = await many(
-    `SELECT i.id, i.title, i.price_kes AS price, ${SALE_SQL}, i.category_id AS "categoryId", i.delivery_mode AS mode, (i.stock = 0) AS "soldOut", (${VISIBLE()}) AS visible,
+    `SELECT i.id, i.title, i.price_kes AS price, ${SALE_SQL}, i.category_id AS "categoryId", i.delivery_mode AS mode, (i.stock = 0) AS "soldOut", (${VISIBLE()}) AS visible, least(greatest(i.stock - i.reserved, 0), ${config.repeat.maxQuantity})::int AS most,
             (SELECT id FROM item_images WHERE item_id = i.id ORDER BY id LIMIT 1) AS image
        FROM cart_items c JOIN items i ON i.id = c.item_id WHERE c.user_id = $1 ORDER BY c.added_at`, [req.user.id]);
   res.json(rows.map(({ visible, image, ...r }) => ({
@@ -199,6 +199,8 @@ shop.post('/api/orders', client, limit('order', 10, 600), async (req, res) => {
     expected: req.body.expected ? v.int(req.body.expected, 'Price', 1, 250000) : null, // the price the customer saw
     delivery: v.str(req.body.delivery, 'Delivery details', { max: 300, multiline: true }), // required for physical items
     location: place(req.body.location),
+    quantity: req.body.quantity === undefined ? 1 : v.int(req.body.quantity, 'Quantity', 1, config.repeat.maxQuantity),
+    confirmRepeat: req.body.confirmRepeat === true,
   };
   // Nobody can flood one phone with PIN prompts, even using many accounts.
   await hit(`stk-phone:${input.phone}`, 5, 3600);
@@ -211,7 +213,7 @@ shop.post('/api/orders', client, limit('order', 10, 600), async (req, res) => {
 shop.post('/api/orders/batch', client, limit('order', 10, 600), async (req, res) => {
   if (!paymentsConfigured()) throw new v.HttpError(503, 'Payments are not set up yet');
   if (config.requireVerifiedEmail && !req.user.email_verified_at) throw new v.HttpError(403, 'Confirm your email first');
-  if (!Array.isArray(req.body.itemIds) || req.body.itemIds.length < 2 || req.body.itemIds.length > 20) throw new v.HttpError(400, 'Choose between 2 and 20 items');
+  if (!Array.isArray(req.body.itemIds) || req.body.itemIds.length < 1 || req.body.itemIds.length > 20) throw new v.HttpError(400, 'Choose between 1 and 20 items');
   const itemIds = req.body.itemIds.map((n) => v.id(n));
   if (new Set(itemIds).size !== itemIds.length) throw new v.HttpError(400, 'Each item can only be chosen once');
   const input = {
@@ -219,7 +221,11 @@ shop.post('/api/orders/batch', client, limit('order', 10, 600), async (req, res)
     expected: req.body.expected ? v.int(req.body.expected, 'Total', 1, 5000000) : null, // the total the customer saw
     delivery: v.str(req.body.delivery, 'Delivery details', { max: 300, multiline: true }),
     location: place(req.body.location),
+    quantities: {}, confirmRepeat: req.body.confirmRepeat === true,
   };
+  const wanted = req.body.quantities && typeof req.body.quantities === 'object' ? req.body.quantities : {};
+  for (const id of itemIds) input.quantities[id] = wanted[id] === undefined ? 1 : v.int(wanted[id], 'Quantity', 1, config.repeat.maxQuantity);
+  if (Object.values(input.quantities).reduce((a, b) => a + b, 0) > 30) throw new v.HttpError(400, 'You can buy at most 30 things at once');
   await hit(`stk-phone:${input.phone}`, 5, 3600);
   await hit(`stk-ip:${req.ip}`, 30, 3600);
   const order = await createBatch(req.user, input);

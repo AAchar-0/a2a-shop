@@ -2,7 +2,7 @@
 import { callPanel } from './call.js';
 import { addressFields, addressLine, countryCode } from './address.js';
 import { startHuman } from './human.js';
-import { h, api, session, money, when, ago, codeDigits, stars, starInput, toast, form, field, act, avatar, footer, chatBox, codeField, foreign, SIGNS, ratesCredit, locationLinks, pickMap, icon, tabbar, tabName, mapBox, navItem, profileIcon } from './lib.js';
+import { h, api, session, money, when, ago, codeDigits, stars, starInput, toast, form, stepper, field, act, avatar, footer, chatBox, codeField, foreign, SIGNS, ratesCredit, locationLinks, pickMap, icon, tabbar, tabName, mapBox, navItem, profileIcon } from './lib.js';
 import { createBell } from './bell.js';
 import { priceWith } from './offers.js';
 import { startAssistant } from './assistant.js';
@@ -20,6 +20,8 @@ let pollTimer = null;
 let myOffers = [];
 const dealsFor = (items) => priceWith(myOffers, items.map((i) => ({ id: i.id, categoryId: i.categoryId, price: i.price, sale: i.sale ?? null, label: i.saleLabel ?? null })));
 const dealOf = (i) => dealsFor([i]).get(i.id);
+// Several of one item: each unit is priced on its own, with the same numbering the server uses (item number x 100 + its place).
+const expand = (items, qtyOf = () => 1) => items.flatMap((i) => Array.from({ length: qtyOf(i) }, (_, k) => ({ ...i, id: i.id * 100 + k })));
 const totalOf = (items) => [...dealsFor(items).values()].reduce((n, d) => n + d.price, 0);
 const offerLeft = (deal) => myOffers.find((o) => o.id === deal.offerId)?.left ?? 0;
 let page = 0;        // changes on navigation, so old timers stop
@@ -202,12 +204,16 @@ async function item(id) {
   let action;
   let payButton = null;
   const picker = online ? null : deliveryPicker({ onState: (ok) => { if (payButton) payButton.hidden = !ok; } });
-  const payForm = form([field(phoneLabel(), 'phone', { type: 'tel', required: true, placeholder: '0712 345 678', autocomplete: 'tel' }),
+  let qty = 1;
+  const unitsTotal = () => totalOf(expand([data], () => qty));
+  const qtyUi = data.most > 1 ? stepper({ max: data.most, onChange: (n) => { qty = n; payButton.textContent = `Pay ${money(unitsTotal())}`; } }) : null;
+  const payForm = form([qtyUi && h('div', { class: 'qty-row' }, h('span', {}, 'Quantity'), qtyUi.el, data.most < 10 && h('span', { class: 'muted' }, `${data.most} left`)),
+    field(phoneLabel(), 'phone', { type: 'tel', required: true, placeholder: '0712 345 678', autocomplete: 'tel' }),
     online ? h('p', { class: 'muted' }, 'This item is sent to you online, so no delivery details are needed.') : picker.el],
-  `Pay ${money(pay)}`, async (f) => {
+  () => `Pay ${money(unitsTotal())}`, async (f) => {
     const where = picker?.get() ?? { delivery: '', location: null };
-    const order = await api('/api/orders', { method: 'POST', body: { itemId: data.id, expected: pay, phone: f.phone, delivery: where.delivery, location: where.location } });
-    afterOrder(order, `#/order/${order.ref}`);
+    const order = await buy('/api/orders', { itemId: data.id, quantity: qty, expected: unitsTotal(), phone: f.phone, delivery: where.delivery, location: where.location });
+    if (order) afterOrder(order, qty > 1 ? `#/order/${order.ref}/all` : `#/order/${order.ref}`);
   });
   payButton = payForm.querySelector('button[type=submit]');
   payButton.hidden = Boolean(picker); // the Pay button appears once the location step is done
@@ -386,6 +392,34 @@ function locationEditor(ref, o) {
   return h('div', { class: 'panel' }, h('h2', {}, 'Delivery location'), h('p', { class: 'muted' }, 'You can change this until the deliverer collects your order from the shop.'), picker.el);
 }
 
+// Buying again soon after a paid purchase: the shop asks first. Resolves true (go ahead) or false (cancel).
+function askRepeat(info) {
+  return new Promise((resolve) => {
+    const box = h('dialog', { class: 'confirm', 'aria-labelledby': 'repeat-title' });
+    const done = (yes) => { window.removeEventListener('hashchange', cancel); if (box.open) box.close(); box.remove(); resolve(yes); };
+    const cancel = () => done(false);
+    const names = (info.titles || []).map((t) => `"${t}"`).join(', ');
+    box.append(h('h2', { id: 'repeat-title' }, 'Buy again?'),
+      h('p', {}, `You just made a successful purchase of ${names} ${info.minutes} minute${info.minutes === 1 ? '' : 's'} ago. Are you sure you want to buy it again?`),
+      h('div', { class: 'row actions repeat-actions' },
+        h('button', { type: 'button', onclick: () => done(true) }, 'Confirm another purchase'),
+        h('button', { type: 'button', class: 'ghost', onclick: cancel }, 'Cancel')));
+    box.addEventListener('cancel', (e) => { e.preventDefault(); cancel(); });
+    window.addEventListener('hashchange', cancel);
+    document.body.append(box);
+    box.showModal();
+  });
+}
+// Sends a purchase. If the shop says it is a repeat of a recent paid purchase, the customer is asked and the same request is sent again
+// with their answer. Returns the order, or null when the customer cancelled.
+async function buy(path, body) {
+  try { return await api(path, { method: 'POST', body }); } catch (e) {
+    if (e.data?.code !== 'repeat') throw e;
+    if (!(await askRepeat(e.data))) return null;
+    return api(path, { method: 'POST', body: { ...body, confirmRepeat: true } });
+  }
+}
+
 // Paystack's own payment page is the only outside address a customer is ever sent to. It must look exactly like one.
 const PAY_URL = /^https:\/\/[a-z0-9-]+(\.[a-z0-9-]+)*\.paystack\.com\/[A-Za-z0-9_\-./?=&%]{1,300}$/;
 const afterOrder = (order, orderPage) => (PAY_URL.test(order.payUrl || '') ? window.location.assign(order.payUrl) : go(orderPage));
@@ -394,7 +428,10 @@ const phoneLabel = () => (config.provider === 'paystack' ? 'Phone number (for de
 // Pay for one cart item or several at once: one phone number and one M-Pesa prompt for everything chosen.
 function checkout(items) {
   const deals = dealsFor(items);
-  const total = totalOf(items);
+  const qtys = new Map(items.map((i) => [i.id, 1]));
+  const total = () => totalOf(expand(items, (i) => qtys.get(i.id)));
+  const totalLine = h('p', { class: 'price' }, `Total: ${money(total())}`);
+  const refresh = () => { totalLine.textContent = `Total: ${money(total())}`; if (payButton) payButton.textContent = `Pay ${money(total())}`; };
   const physical = items.some((i) => i.mode !== 'online');
   const box = h('dialog', { class: 'confirm', 'aria-labelledby': 'checkout-title' });
   const close = () => { window.removeEventListener('hashchange', close); if (box.open) box.close(); box.remove(); };
@@ -403,20 +440,22 @@ function checkout(items) {
   const pay = form([
     field(phoneLabel(), 'phone', { type: 'tel', required: true, placeholder: '0712 345 678', autocomplete: 'tel' }),
     physical ? picker.el : h('p', { class: 'muted' }, 'These items are sent to you online, so no delivery details are needed.'),
-  ], `Pay ${money(total)}`, async (f) => {
+  ], () => `Pay ${money(total())}`, async (f) => {
     const where = picker?.get() ?? { delivery: '', location: null };
     const body = { phone: f.phone, delivery: where.delivery, location: where.location };
+    const count = [...qtys.values()].reduce((a, b) => a + b, 0);
     const made = items.length === 1
-      ? await api('/api/orders', { method: 'POST', body: { itemId: items[0].id, expected: total, ...body } })
-      : await api('/api/orders/batch', { method: 'POST', body: { itemIds: items.map((i) => i.id), expected: total, ...body } });
+      ? await buy('/api/orders', { itemId: items[0].id, quantity: qtys.get(items[0].id), expected: total(), ...body })
+      : await buy('/api/orders/batch', { itemIds: items.map((i) => i.id), quantities: Object.fromEntries(qtys), expected: total(), ...body });
+    if (!made) return; // the customer cancelled the "buy again?" question
     close();
-    afterOrder(made, items.length === 1 ? `#/order/${made.ref}` : `#/order/${made.ref}/all`);
+    afterOrder(made, count === 1 ? `#/order/${made.ref}` : `#/order/${made.ref}/all`);
   });
   payButton = pay.querySelector('button[type=submit]');
   payButton.hidden = Boolean(picker); // the Pay button appears once the location step is done
   box.append(h('h2', { id: 'checkout-title' }, config.provider === 'paystack' ? 'Pay by card, M-Pesa or bank' : 'Pay with M-Pesa'),
-    h('ul', { class: 'list' }, items.map((i) => h('li', { class: 'row' }, h('span', { class: 'grow' }, i.title), h('span', { class: 'price' }, deals.get(i.id).percent ? [h('s', { class: 'was' }, money(i.price)), ' ', money(deals.get(i.id).price)] : money(i.price))))),
-    h('p', { class: 'price' }, `Total: ${money(total)}`),
+    h('ul', { class: 'list' }, items.map((i) => h('li', { class: 'row' }, h('span', { class: 'grow' }, i.title), i.most > 1 && stepper({ max: i.most, label: `Quantity of ${i.title}`, onChange: (n) => { qtys.set(i.id, n); refresh(); } }).el, h('span', { class: 'price' }, deals.get(i.id).percent ? [h('s', { class: 'was' }, money(i.price)), ' ', money(deals.get(i.id).price)] : money(i.price))))),
+    totalLine,
     config.paymentsTestMode && h('p', { class: 'safety' }, 'Payments are running in test mode. No real money is taken and nothing is delivered yet.'),
     pay, h('div', { class: 'row actions' }, h('button', { type: 'button', class: 'ghost', onclick: close }, 'Cancel')));
   box.addEventListener('cancel', (e) => { e.preventDefault(); close(); }); // the Escape key

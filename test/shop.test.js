@@ -1403,3 +1403,57 @@ test('place search: a place written in a different order is still found, a secon
     app.config.place.enabled = false;
   }
 });
+
+test('quantity: several of one item in one payment, limited by stock; repeat purchases are held back then confirmed', async () => {
+  await app.db.query('DELETE FROM rate_limits');
+  const hal = await client('hal');
+  const id = await newItem({ price: 400, stock: 4 });
+  const page = (await hal.get(`/api/items/${id}`)).data;
+  assert.equal(page.most, 4, 'the page says how many can be bought');
+  const body = { itemId: id, phone: '0744444444', delivery: 'Nairobi CBD pickup' };
+  assert.equal((await hal.post('/api/orders', { ...body, quantity: 11 })).status, 400, 'above the maximum');
+  assert.equal((await hal.post('/api/orders', { ...body, quantity: 5, expected: 2000 })).status, 409, 'more than the stock');
+  assert.equal((await hal.post('/api/orders', { ...body, quantity: 3, expected: 1 })).status, 409, 'a wrong total');
+  assert.equal((await one('SELECT reserved FROM items WHERE id=$1', [id])).reserved, 0);
+  const made = await hal.post('/api/orders', { ...body, quantity: 3, expected: 1200 });
+  assert.equal(made.status, 201);
+  assert.equal(app.mpesa.pushes.at(-1).Amount, 1200, 'one payment for all three');
+  assert.equal((await one('SELECT reserved FROM items WHERE id=$1', [id])).reserved, 3);
+  assert.equal((await one('SELECT count(*)::int AS n FROM orders WHERE item_id = $2 AND batch_ref = (SELECT batch_ref FROM orders WHERE ref=$1)', [made.data.ref, id])).n, 3);
+  assert.equal((await hal.post('/api/orders', { ...body, quantity: 1 })).status, 409, 'an unpaid order for the item blocks another');
+  app.mpesa.query = { ResultCode: '0' };
+  await callback(made.data.ref, app.mpesa.pushes.at(-1).id, { amount: 1200, receipt: 'QKTQTY0001' });
+  assert.deepEqual(await one('SELECT stock, reserved FROM items WHERE id=$1', [id]), { stock: 1, reserved: 0 });
+
+  await app.db.query('DELETE FROM rate_limits');
+  // Right after a paid purchase: refused with the minutes to wait, and no confirmation can override it.
+  const quick = await hal.post('/api/orders', { ...body, quantity: 1, confirmRepeat: true });
+  assert.equal(quick.status, 409);
+  assert.equal(quick.data.code, 'repeat_wait');
+  assert.match(quick.data.error, /wait/);
+  // After the block time: the customer is asked, and agreeing buys it.
+  await app.db.query(`UPDATE orders SET paid_at = now() - interval '10 minutes' WHERE item_id = $1`, [id]);
+  const ask = await hal.post('/api/orders', { ...body, quantity: 1 });
+  assert.equal(ask.status, 409);
+  assert.deepEqual([ask.data.code, ask.data.minutes, ask.data.titles.length], ['repeat', 10, 1]);
+  assert.equal((await one('SELECT reserved FROM items WHERE id=$1', [id])).reserved, 0, 'asking holds nothing');
+  assert.equal((await hal.post('/api/orders', { ...body, quantity: 1, confirmRepeat: true })).status, 201);
+  await app.db.query('DELETE FROM rate_limits');
+  // Never blocked for good: after the warning time nothing is asked.
+  await app.db.query(`UPDATE orders SET status = 'failed', holds_stock = false WHERE item_id = $1 AND status = 'pending'`, [id]);
+  await app.db.query(`UPDATE items SET reserved = 0 WHERE id = $1`, [id]);
+  await app.db.query(`UPDATE orders SET paid_at = now() - interval '2 days' WHERE item_id = $1`, [id]);
+  assert.equal((await hal.post('/api/orders', { ...body, quantity: 1 })).status, 201);
+});
+
+test('quantity in a cart payment: each item has its own number, offers count every unit', async () => {
+  await app.db.query('DELETE FROM rate_limits');
+  const ida = await client('ida');
+  const x = await newItem({ price: 300, stock: 5 });
+  const y = await newItem({ price: 500, stock: 1 });
+  const res = await ida.post('/api/orders/batch', { itemIds: [x, y], quantities: { [x]: 2, [y]: 1 }, phone: '0755555555', delivery: 'Nairobi CBD pickup', expected: 1100 });
+  assert.equal(res.status, 201);
+  assert.equal(res.data.amount_kes, 1100);
+  assert.equal((await one('SELECT reserved FROM items WHERE id=$1', [x])).reserved, 2);
+  assert.equal((await ida.post('/api/orders/batch', { itemIds: [x, y], quantities: { [y]: 2 }, phone: '0755555555', delivery: 'Nairobi CBD pickup' })).status, 409);
+});

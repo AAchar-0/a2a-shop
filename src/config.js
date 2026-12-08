@@ -59,6 +59,9 @@ export const config = {
   // The invisible sign-up check (see human.js): puzzle size in bits (a multiple of 4) and how old a ticket must be.
   human: { bits: env.NODE_ENV === 'test' ? 8 : 16, minMs: env.NODE_ENV === 'test' ? 0 : 3000 },
   inventory: { url: (env.INVENTORY_URL || '').replace(/\/+$/, ''), user: env.INVENTORY_USER || '', password: env.INVENTORY_PASSWORD || '' },
+  // Buying again: the same product cannot be bought again within blockMinutes of a paid purchase; after that, until warnHours
+  // have passed, the customer must confirm. maxQuantity is how many of one product can go in one purchase.
+  repeat: { blockMinutes: Math.max(0, int(env.REPEAT_BLOCK_MINUTES, 2)), warnHours: Math.max(0, int(env.REPEAT_WARN_HOURS, 24)), maxQuantity: Math.min(20, Math.max(1, int(env.MAX_QUANTITY, 10))) },
   // Place search (names of schools, campuses, roads). The two addresses can be changed only outside production, for tests.
   place: {
     enabled: env.NODE_ENV !== 'test',

@@ -38,10 +38,11 @@ async function call(path, { method = 'GET', body, again = true } = {}) {
 
 // Before a payment prompt is sent, ask the inventory live whether the items are in stock. If it says no, or cannot be reached,
 // the order is refused: the shop never takes money for something the inventory cannot confirm. Items without a SKU are not checked.
-export async function ensureInStock(itemIds) {
+export async function ensureInStock(itemIds, quantities = {}) {
   if (!inventoryOn()) return;
-  const skus = (await many('SELECT sku, title FROM items WHERE id = ANY($1::bigint[]) AND sku IS NOT NULL', [itemIds]));
-  for (const { sku, title } of skus) {
+  const skus = (await many('SELECT id, sku, title FROM items WHERE id = ANY($1::bigint[]) AND sku IS NOT NULL', [itemIds]));
+  for (const { id, sku, title } of skus) {
+    const want = Number(quantities[id]) || 1;
     let res;
     try { res = await call(`/api/sync/stock/${encodeURIComponent(sku)}`); }
     catch (e) {
@@ -61,7 +62,7 @@ export async function ensureInStock(itemIds) {
     }
     // Sales that were paid but not yet sent to the inventory are still in its number.
     const waiting = (await one(`SELECT coalesce(sum(quantity), 0)::int AS n FROM inventory_outbox WHERE sku = $1 AND done_at IS NULL AND failed_at IS NULL`, [sku])).n;
-    if (res.data.quantity - waiting < 1) throw new HttpError(409, `Sorry, "${title}" is out of stock`);
+    if (res.data.quantity - waiting < want) throw new HttpError(409, res.data.quantity - waiting < 1 ? `Sorry, "${title}" is out of stock` : `Only ${res.data.quantity - waiting} of "${title}" left`);
   }
   await query(`DELETE FROM inventory_sync WHERE key = 'stock_problem'`); // the check works again
 }

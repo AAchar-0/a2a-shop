@@ -106,7 +106,7 @@ export async function api(path, { method = 'GET', body, file } = {}) {
   if (file) headers['content-type'] = file.type;
   const r = await fetch(path, { method, headers, body: file || (body && JSON.stringify(body)), credentials: 'same-origin' });
   const data = r.status === 204 ? null : await r.json().catch(() => null);
-  if (!r.ok) throw Object.assign(new Error(data?.error || 'Request failed'), { status: r.status });
+  if (!r.ok) throw Object.assign(new Error(data?.error || 'Request failed'), { status: r.status, data });
   return data;
 }
 
@@ -224,7 +224,8 @@ export function saveButton(label, root, save, { editLabel = 'Edit' } = {}) {
 
 export function form(fields, submitLabel, onSubmit, { lock = false, editLabel = 'Edit' } = {}) {
   const error = h('p', { class: 'error', role: 'alert' });
-  const button = h('button', { type: 'submit' }, submitLabel);
+  const label = () => (typeof submitLabel === 'function' ? submitLabel() : submitLabel); // a function lets the label follow, say, a total
+  const button = h('button', { type: 'submit' }, label());
   const el = h('form', {
     onsubmit: async (e) => {
       e.preventDefault();
@@ -241,13 +242,30 @@ export function form(fields, submitLabel, onSubmit, { lock = false, editLabel = 
           const box = el.querySelector('input[name="code"]'); box.value = ''; box.dispatchEvent(new Event('input', { bubbles: false })); code.classList.add('wrong'); box.focus();
         }
       }
-      button.textContent = submitLabel;
+      button.textContent = label();
       button.disabled = false;
     },
   }, fields, h('div', { class: 'row actions' }, button), error);
   // After a reset (for example once a password was changed), any password that was shown goes back to hidden.
   el.addEventListener('reset', () => el.querySelectorAll('.pw-toggle[aria-pressed="true"]').forEach((b) => b.click()));
   return el;
+}
+// How many to buy: a number box with a left and a right button. Typing works too, and the keyboard's up and down arrows.
+// The number is always kept between 1 and max.
+export function stepper({ max = 10, value = 1, label = 'Quantity', onChange = () => {} } = {}) {
+  const clamp = (n) => Math.min(max, Math.max(1, Math.floor(Number(n)) || 1));
+  const input = h('input', { type: 'number', inputmode: 'numeric', min: 1, max, step: 1, value, class: 'qty-input', 'aria-label': label });
+  const get = () => clamp(input.value);
+  const less = h('button', { type: 'button', class: 'qty-btn', 'aria-label': 'One less' }, '‹');
+  const more = h('button', { type: 'button', class: 'qty-btn', 'aria-label': 'One more' }, '›');
+  const sync = () => { less.disabled = get() <= 1; more.disabled = get() >= max; };
+  const set = (n) => { input.value = String(clamp(n)); sync(); onChange(get()); };
+  less.addEventListener('click', () => set(get() - 1));
+  more.addEventListener('click', () => set(get() + 1));
+  input.addEventListener('input', () => { if (input.value !== '') { sync(); onChange(get()); } }); // while typing, an empty box is allowed
+  input.addEventListener('change', () => set(get())); // when leaving the box, a missing or wrong number is corrected
+  sync();
+  return { el: h('div', { class: 'qty' }, less, input, more), get, set };
 }
 // A password box with an eye button that shows or hides what has been typed.
 function withEye(control) {

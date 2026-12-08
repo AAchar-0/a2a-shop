@@ -48,7 +48,7 @@ export function createApp() {
     const message = err.expose && err.type === undefined ? err.message
       : status === 413 ? 'That upload is too large' : status < 500 ? 'Request not understood' : 'Something went wrong. Please try again.';
     if (res.headersSent) return res.end();
-    res.status(status).json({ error: message });
+    res.status(status).json(err.expose && err.extra ? { error: message, ...err.extra } : { error: message });
   });
   return app;
 }

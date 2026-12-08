@@ -33,7 +33,28 @@ export async function postMessage(db, { clientId, senderId = null, fromStaff, bo
   return rows[0].id;
 }
 
-export async function createOrder(user, { itemId, phone, delivery, location, expected }) {
+// Buying the same product again: right after a paid purchase it is refused (probably a double click or a mistake); later, until
+// config.repeat.warnHours have passed, the customer must confirm it. An unpaid order never counts, and nothing is ever blocked for good.
+async function checkRepeat(userId, itemIds, confirmed) {
+  const { blockMinutes, warnHours } = config.repeat;
+  if (!warnHours) return;
+  const rows = (await query(
+    `SELECT i.title, extract(epoch FROM now() - max(o.paid_at))::int AS secs FROM orders o JOIN items i ON i.id = o.item_id
+      WHERE o.user_id = $1 AND o.item_id = ANY($2::bigint[]) AND o.status = 'paid' AND o.paid_at > now() - make_interval(hours => $3)
+      GROUP BY i.id, i.title ORDER BY max(o.paid_at) DESC`, [userId, itemIds, warnHours])).rows;
+  if (!rows.length) return;
+  const youngest = Math.min(...rows.map((r) => r.secs));
+  const names = rows.map((r) => `"${r.title}"`).join(', ');
+  if (youngest < blockMinutes * 60) {
+    const wait = Math.ceil((blockMinutes * 60 - youngest) / 60);
+    throw new HttpError(409, `You just bought ${names}. To stop accidental double purchases, please wait ${wait} more minute${wait === 1 ? '' : 's'} before buying it again.`, { code: 'repeat_wait', wait });
+  }
+  if (!confirmed) throw new HttpError(409, `You bought ${names} ${Math.max(1, Math.round(youngest / 60))} minutes ago.`, { code: 'repeat', minutes: Math.max(1, Math.round(youngest / 60)), titles: rows.map((r) => r.title) });
+}
+
+export async function createOrder(user, { itemId, phone, delivery, location, expected, quantity = 1, confirmRepeat = false }) {
+  if (quantity > 1) return createBatch(user, { itemIds: [itemId], quantities: { [itemId]: quantity }, phone, delivery, location, expected, confirmRepeat });
+  await checkRepeat(user.id, [itemId], confirmRepeat);
   await ensureInStock([itemId]); // the inventory must confirm the stock before anything is reserved or charged
   // 1) Reserve one unit.
   const order = await tx(async (db) => {
@@ -102,8 +123,10 @@ async function ask(checkoutId) {
 // refunds and stock work exactly as before); the orders share a "batch_ref". The first order of the group carries
 // the M-Pesa payment (its ref is the one Safaricom calls back, and it holds the receipt), and the group is always
 // settled, closed or sent for review together.
-export async function createBatch(user, { itemIds, phone, delivery, location, expected }) {
-  await ensureInStock([...new Set(itemIds)]);
+export async function createBatch(user, { itemIds, phone, delivery, location, expected, quantities = {}, confirmRepeat = false }) {
+  const qty = (id) => Math.min(config.repeat.maxQuantity, Math.max(1, Number(quantities[id]) || 1));
+  await checkRepeat(user.id, [...new Set(itemIds)], confirmRepeat);
+  await ensureInStock([...new Set(itemIds)], Object.fromEntries(itemIds.map((id) => [id, qty(id)])));
   const orders = await tx(async (db) => {
     await db.query('SELECT pg_advisory_xact_lock(727002, $1)', [user.id % 2147483647]);
     const ids = [...new Set(itemIds)].sort((a, b) => a - b); // a fixed order prevents deadlocks
@@ -111,24 +134,27 @@ export async function createBatch(user, { itemIds, phone, delivery, location, ex
     for (const id of ids) {
       const { rows: [item] } = await db.query(`SELECT id, category_id, title, price_kes, ${SALE_SQL}, stock, reserved, delivery_mode FROM items i WHERE id = $1 AND ${VISIBLE()} FOR UPDATE`, [id]);
       if (!item) throw new HttpError(404, 'One of these items is no longer available. Reload your cart.');
-      if (item.stock - item.reserved < 1) throw new HttpError(409, item.stock === 0 ? `Sorry, "${item.title}" is out of stock` : `Someone is paying for "${item.title}" right now. Try again in a few minutes.`);
+      const left = item.stock - item.reserved;
+      if (left < qty(id)) throw new HttpError(409, item.stock === 0 ? `Sorry, "${item.title}" is out of stock` : left < 1 ? `Someone is paying for "${item.title}" right now. Try again in a few minutes.` : `Only ${left} of "${item.title}" left`);
       items.push(item);
     }
-    // An offer only covers as many orders as the main admin set, so past that number the normal price applies.
-    const deals = await priceItems(db, user.id, items);
-    const total = items.reduce((sum, i) => sum + deals.get(Number(i.id)).price, 0);
+    // One order per unit. A unit gets its own number (item id x 100 + its place) so each one is priced on its own; an offer only
+    // covers as many orders as the main admin set, so past that number the normal price applies.
+    const units = items.flatMap((item) => Array.from({ length: qty(item.id) }, (_, k) => ({ ...item, unit: Number(item.id) * 100 + k })));
+    const deals = await priceItems(db, user.id, units.map((u) => ({ ...u, id: u.unit })));
+    const total = units.reduce((sum, u) => sum + deals.get(u.unit).price, 0);
     if (expected && expected !== total) throw new HttpError(409, 'The total has changed. Reload your cart to see the new total.');
     if (items.some((i) => i.delivery_mode !== 'online') && delivery.length < 3) throw new HttpError(400, 'Delivery details are required');
     const { rows: [mine] } = await db.query(`SELECT count(DISTINCT coalesce(batch_ref, id::text))::int AS n, count(*) FILTER (WHERE item_id = ANY($2::bigint[]))::int AS same FROM orders WHERE user_id = $1 AND status = 'pending'`, [user.id, ids]);
     if (mine.same > 0 || mine.n >= 2) throw new HttpError(409, 'Finish the payment prompt already on your phone first');
     const batchRef = newRef();
     const made = [];
-    for (const item of items) {
-      await db.query('UPDATE items SET reserved = reserved + 1 WHERE id = $1', [item.id]);
+    for (const item of items) await db.query('UPDATE items SET reserved = reserved + $2 WHERE id = $1', [item.id, qty(item.id)]);
+    for (const item of units) {
       const online = item.delivery_mode === 'online';
       const { rows: [o] } = await db.query(
         `INSERT INTO orders (ref, user_id, item_id, amount_kes, phone, delivery, status, delivery_mode, lat, lon, batch_ref, offer_id, list_kes) VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,$11,$12) RETURNING *`,
-        [newRef(), user.id, item.id, deals.get(Number(item.id)).price, phone, online ? '' : delivery, item.delivery_mode, online ? null : (location?.lat ?? null), online ? null : (location?.lon ?? null), batchRef, deals.get(Number(item.id)).offerId, item.price_kes]); // prices always come from the database
+        [newRef(), user.id, item.id, deals.get(item.unit).price, phone, online ? '' : delivery, item.delivery_mode, online ? null : (location?.lat ?? null), online ? null : (location?.lon ?? null), batchRef, deals.get(item.unit).offerId, item.price_kes]); // prices always come from the database
       made.push(o);
     }
     return { lead: made[0], total };
